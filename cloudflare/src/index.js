@@ -22,7 +22,7 @@ export default {async fetch(request,env){
  try{
   if(path==="/v1/app/events"&&request.method==="POST"){
    const b=await request.json();if(typeof b.run!=="string"||typeof b.event_type!=="string")return json({error:"run and event_type required"},400);
-   const run=b.run.slice(0,180);await db(env,"ace_training_jobs?on_conflict=run",{method:"POST",body:JSON.stringify([{run,status:b.status||b.event_type,details:b.details||{},updated_at:new Date().toISOString()}])});
+   const run=b.run.slice(0,180);await db(env,"ace_training_jobs?on_conflict=run",{method:"POST",body:JSON.stringify([{run,status:b.status||b.event_type,details:b.details||b.payload||{},updated_at:new Date().toISOString()}])});
    await db(env,"ace_training_events?on_conflict=event_id",{method:"POST",body:JSON.stringify([{event_id:b.event_id||crypto.randomUUID(),run,event_type:b.event_type,payload:b.payload||{},source:"ace"}])});
    return json({ok:true});
   }
