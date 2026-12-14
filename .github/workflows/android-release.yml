@@ -15,8 +15,11 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
-      - name: Expand complete ACE project source
-        run: tar -xJf ace-project.tar.xz -C .
+      - name: Reassemble and expand ACE source archive
+        run: |
+          cat ace-project.tar.xz.part* > ace-project.tar.xz.b64
+          base64 --decode ace-project.tar.xz.b64 > ace-project.tar.xz
+          tar -xJf ace-project.tar.xz -C .
 
       - name: Set up Java
         uses: actions/setup-java@v4
