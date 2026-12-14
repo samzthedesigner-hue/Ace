@@ -29,7 +29,8 @@ export default {async fetch(request,env){
   if(path==="/v1/jobs"&&request.method==="GET")return json({jobs:await db(env,"ace_training_jobs?select=run,status,details,created_at,updated_at&order=updated_at.desc&limit=100")});
   if(path==="/v1/events"&&request.method==="GET"){
    const after=url.searchParams.get("after")||"1970-01-01T00:00:00Z";
-   return json({events:await db(env,"ace_training_events?select=event_id,run,event_type,payload,source,created_at&created_at=gt."+encodeURIComponent(after)+"&order=created_at.asc&limit=1000")});
+   const offset=Math.max(0,Math.min(1000000,parseInt(url.searchParams.get("offset")||"0",10)||0));
+   return json({events:await db(env,"ace_training_events?select=event_id,run,event_type,payload,source,created_at&created_at=gt."+encodeURIComponent(after)+"&order=created_at.asc,event_id.asc&limit=1000&offset="+offset)});
   }
   const em=path.match(/^\/v1\/jobs\/([^/]+)\/events$/);
   if(em&&request.method==="GET")return json({events:await db(env,"ace_training_events?select=event_id,run,event_type,payload,source,created_at&run=eq."+encodeURIComponent(decodeURIComponent(em[1]))+"&order=created_at.asc&limit=1000")});

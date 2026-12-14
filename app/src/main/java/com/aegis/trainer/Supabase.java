@@ -25,11 +25,18 @@ public final class Supabase {
  }
  public static String test(Context c)throws Exception{JSONObject h=new JSONObject(call(c,"/v1/health"));if(!h.optBoolean("ok"))throw new IOException("Cloudflare backend health check failed.");call(c,"/v1/jobs");return "Authenticated backend and Supabase job retrieval are reachable.";}
  public static String sync(Context c)throws Exception{
-  JSONObject jobs=new JSONObject(call(c,"/v1/jobs")),events=new JSONObject(call(c,"/v1/events"));
-  JSONArray ja=jobs.optJSONArray("jobs"),ea=events.optJSONArray("events");AceDatabase db=new AceDatabase(c);int jc=0,ec=0;
+  JSONObject jobs=new JSONObject(call(c,"/v1/jobs"));JSONArray ja=jobs.optJSONArray("jobs");
+  AceDatabase db=new AceDatabase(c);int jc=0,ec=0;
   if(ja!=null)for(int i=0;i<ja.length();i++){db.saveJob(ja.getJSONObject(i));jc++;}
-  if(ea!=null)for(int i=0;i<ea.length();i++){db.saveEvent(ea.getJSONObject(i));ec++;}
-  db.close();return "Supabase sync complete. Retrieved "+jc+" jobs and "+ec+" telemetry events into ACE's local database.";
+  String cursor=Vault.prefs(c).getString("supabase_event_cursor","1970-01-01T00:00:00Z");int offset=0;
+  while(true){
+   String path="/v1/events?after="+java.net.URLEncoder.encode(cursor,"UTF-8")+"&offset="+offset;
+   JSONObject page=new JSONObject(call(c,path));JSONArray rows=page.optJSONArray("events");int count=rows==null?0:rows.length();
+   if(rows!=null)for(int i=0;i<count;i++){JSONObject event=rows.getJSONObject(i);db.saveEvent(event);String created=event.optString("created_at","");if(created.compareTo(cursor)>0)cursor=created;ec++;}
+   if(count<1000)break;offset+=1000;
+  }
+  db.close();if(ec>0)Vault.prefs(c).edit().putString("supabase_event_cursor",cursor).apply();
+  return "Supabase sync complete. Retrieved "+jc+" jobs and "+ec+" new telemetry events into ACE's local database.";
  }
  public static String history(Context c){AceDatabase db=new AceDatabase(c);String s=db.summary();db.close();return s;}
 }
