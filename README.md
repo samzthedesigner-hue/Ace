@@ -4,7 +4,7 @@ ACE is an Android control app for importing a training workload and submitting i
 
 ## App workflow
 
-1. Save Kaggle username/API token in the encrypted Credential Vault. Optional Hugging Face repository/token and Supabase URL/key are also supported.
+1. Save Kaggle username/API token in the encrypted Credential Vault. Optional Hugging Face repository/token, Supabase URL/key and Cloudflare bridge token are also supported.
 2. Import your own `.py` file; ACE stores it in app-private storage as `training.py`.
 3. Optionally attach Kaggle dataset identifiers (`owner/dataset`) or upload curated data as a private Kaggle dataset.
 4. Submit to Kaggle CPU. The imported source is sent unchanged, internet access is enabled and GPU is disabled.
@@ -37,3 +37,8 @@ The Data Sources panel accepts direct HTTPS file or API download URLs, one per l
 - `ACE_SOURCE_FILES`: JSON list of downloaded file paths
 
 The imported `training.py` is not edited or replaced in ACE storage. It runs after acquisition in the same Python process. The training file must consume the supplied directory/manifest if it needs the downloaded material; ACE cannot infer a model's data schema. Use direct downloadable file/API endpoints, not general website homepages. HTTPS is required. Kaggle internet access must be enabled for remote acquisition to work; Kaggle's public API behaviour and account settings can constrain this. If Kaggle runs with internet disabled, external URL acquisition will fail. Kaggle's API kernel metadata natively supports Kaggle dataset slugs, not arbitrary URL data-source entries; ACE therefore uses a pre-execution fetch adapter rather than pretending URLs are Kaggle dataset IDs.
+
+
+## Credential handling
+
+Kaggle, Hugging Face, Supabase and Cloudflare credential values are stored locally using Android Keystore-backed AES-GCM encryption. Cloudflare credentials remain on the ACE side; they are not included in the Kaggle job payload. Kaggle's documented Secrets interface is managed through the Kaggle website and is not exposed by the public CLI, so ACE does not silently copy HF or Supabase secrets into notebook source. Configure Kaggle Secrets separately for workloads that require private HF/Supabase access until a secure broker integration is deployed.
