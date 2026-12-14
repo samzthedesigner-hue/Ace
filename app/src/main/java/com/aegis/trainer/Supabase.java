@@ -28,14 +28,14 @@ public final class Supabase {
   JSONObject jobs=new JSONObject(call(c,"/v1/jobs"));JSONArray ja=jobs.optJSONArray("jobs");
   AceDatabase db=new AceDatabase(c);int jc=0,ec=0;
   if(ja!=null)for(int i=0;i<ja.length();i++){db.saveJob(ja.getJSONObject(i));jc++;}
-  String cursor=Vault.prefs(c).getString("supabase_event_cursor","1970-01-01T00:00:00Z");int offset=0;
+  String cursor=Vault.prefs(c).getString("supabase_event_cursor","1970-01-01T00:00:00Z");String latest=cursor;int offset=0;
   while(true){
    String path="/v1/events?after="+java.net.URLEncoder.encode(cursor,"UTF-8")+"&offset="+offset;
    JSONObject page=new JSONObject(call(c,path));JSONArray rows=page.optJSONArray("events");int count=rows==null?0:rows.length();
-   if(rows!=null)for(int i=0;i<count;i++){JSONObject event=rows.getJSONObject(i);db.saveEvent(event);String created=event.optString("created_at","");if(created.compareTo(cursor)>0)cursor=created;ec++;}
+   if(rows!=null)for(int i=0;i<count;i++){JSONObject event=rows.getJSONObject(i);db.saveEvent(event);String created=event.optString("created_at","");if(created.compareTo(latest)>0)latest=created;ec++;}
    if(count<1000)break;offset+=1000;
   }
-  db.close();if(ec>0)Vault.prefs(c).edit().putString("supabase_event_cursor",cursor).apply();
+  db.close();if(latest.compareTo(cursor)>0)Vault.prefs(c).edit().putString("supabase_event_cursor",latest).apply();
   return "Supabase sync complete. Retrieved "+jc+" jobs and "+ec+" new telemetry events into ACE's local database.";
  }
  public static String history(Context c){AceDatabase db=new AceDatabase(c);String s=db.summary();db.close();return s;}
