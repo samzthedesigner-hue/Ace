@@ -16,6 +16,13 @@ public final class Supabase {
   int code=h.getResponseCode();String body=Api.read(code<400?h.getInputStream():h.getErrorStream());h.disconnect();
   if(code>=400)throw new IOException("ACE backend HTTP "+code+": "+body);return body;
  }
+ public static void recordJob(Context c,String run,String event,String payload)throws Exception{
+  String token=Vault.get(c,"cfbridge");if(token.isEmpty())throw new IOException("ACE bridge token is not configured.");
+  JSONObject body=new JSONObject().put("run",run).put("event_type",event).put("status",event).put("payload",new JSONObject().put("raw",payload==null?"":payload));
+  HttpURLConnection h=(HttpURLConnection)new URL(worker(c)+"/v1/app/events").openConnection();h.setConnectTimeout(20000);h.setReadTimeout(30000);h.setRequestMethod("POST");h.setDoOutput(true);
+  h.setRequestProperty("Authorization","Bearer "+token);h.setRequestProperty("Content-Type","application/json");h.getOutputStream().write(body.toString().getBytes("UTF-8"));
+  int code=h.getResponseCode();String response=Api.read(code<400?h.getInputStream():h.getErrorStream());h.disconnect();if(code>=400)throw new IOException("ACE telemetry HTTP "+code+": "+response);
+ }
  public static String test(Context c)throws Exception{JSONObject h=new JSONObject(call(c,"/v1/health"));if(!h.optBoolean("ok"))throw new IOException("Cloudflare backend health check failed.");call(c,"/v1/jobs");return "Authenticated backend and Supabase job retrieval are reachable.";}
  public static String sync(Context c)throws Exception{
   JSONObject jobs=new JSONObject(call(c,"/v1/jobs")),events=new JSONObject(call(c,"/v1/events"));

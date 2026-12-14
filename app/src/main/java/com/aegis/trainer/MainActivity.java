@@ -45,6 +45,8 @@ public class MainActivity extends Activity {
         for(String[] s:sources){TextView item=label("• "+s[0]+"\n  "+s[1]+"\n  "+s[2]);item.setPadding(0,dp(9),0,dp(9));content.addView(item);}
         panelEnd();
         space(18);heading("CONNECTIONS & JOB MONITOR");panelStart();button(content,"CREDENTIAL VAULT",false,()->keys());button(content,"CHECK KAGGLE STATUS",false,()->work(()->Api.status(this)));button(content,"TEST SUPABASE CONNECTION",false,()->work(()->Supabase.test(this)));
+        button(content,"SYNC TRAINING DATA FROM SUPABASE",true,()->work(()->Supabase.sync(this)));
+        button(content,"VIEW LOCAL TRAINING HISTORY",false,()->work(()->Supabase.history(this)));
         button(content,"TEST CLOUDFLARE ACE BRIDGE",false,()->work(()->AceBridge.test(this)));
         button(content,"PROCESS REMOTE ACE COMMANDS",false,()->work(()->AceBridge.pollAndExecute(this)));
         button(content,"FETCH LOGS (SUPABASE + KAGGLE)",false,()->work(()->Tracker.run(this)));button(content,"DOWNLOAD HF ARTIFACT",false,()->work(()->{File f=Api.download(this);return "Downloaded: "+f.getName()+" ("+(f.length()/1024)+" KB)";}));button(content,"UPLOAD CURATED FILE TO KAGGLE",false,()->pickData());panelEnd();
