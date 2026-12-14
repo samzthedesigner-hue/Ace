@@ -16,7 +16,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Expand complete ACE project source
-        run: unzip -o ace-project.zip -d .
+        run: tar -xJf ace-project.tar.xz -C .
 
       - name: Set up Java
         uses: actions/setup-java@v4
