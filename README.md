@@ -44,3 +44,17 @@ Kaggle, Hugging Face, Supabase and Cloudflare credential values are stored local
 ## Current implementation boundaries
 
 The APK build and release pipeline is separate from proof of live service integration. A successful build does not prove Kaggle execution, full Hugging Face dataset discovery/acquisition, Cloudflare bridge operation or Supabase write integration; those require dedicated implementation and live tests.
+
+
+## Cloudflare remote-control bridge
+
+ACE includes a Cloudflare Worker + Durable Object command relay under `cloudflare/`. The Worker is the remote backend boundary between an authorised assistant/API client and the ACE Android app. External clients enqueue an allow-listed command; ACE polls the Worker, executes the requested local ACE operation, and posts a result. The bridge never returns Kaggle, Hugging Face, Supabase, or Cloudflare credentials.
+
+Supported command actions:
+- `check_status`: query the currently configured Kaggle kernel status.
+- `submit_training`: submit the imported training.py through the existing ACE Kaggle path.
+- `get_logs`: fetch ACE's current job/log view.
+
+ACE also checks the bridge when the existing Android periodic network job runs (Android may defer this background schedule); the Connections panel has manual test and poll controls. Configure the Worker's `ACE_BRIDGE_TOKEN` secret and enter the deployed Worker URL plus the same bridge token in ACE's encrypted Vault. The Cloudflare account API token is not the runtime bridge credential and is never sent with bridge requests.
+
+Deployment instructions and the OpenAPI contract for an authorised ChatGPT Action/API client are in `cloudflare/README.md` and `cloudflare/openapi.yaml`. This repository change does not deploy a Worker into your Cloudflare account or register a ChatGPT Action: those require your Cloudflare account deployment and an Action/connector connection. Until those are completed, remote assistant access is not live.

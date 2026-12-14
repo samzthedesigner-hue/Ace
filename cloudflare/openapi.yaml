@@ -1,0 +1,78 @@
+openapi: 3.1.0
+info:
+  title: ACE Remote Bridge
+  version: 1.0.0
+  description: Authenticated relay for requesting allow-listed actions on the user's ACE Android app. No secrets are returned.
+servers:
+  - url: https://YOUR-WORKER.workers.dev
+components:
+  securitySchemes:
+    AceBearer:
+      type: http
+      scheme: bearer
+security:
+  - AceBearer: []
+paths:
+  /v1/health:
+    get:
+      operationId: aceBridgeHealth
+      summary: Check whether ACE bridge backend is reachable
+      responses:
+        '200': { description: Bridge health }
+  /v1/commands:
+    post:
+      operationId: sendAceCommand
+      summary: Queue an authorised action for the ACE app to execute
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action:
+                  type: string
+                  enum: [check_status, submit_training, get_logs]
+                payload:
+                  type: object
+      responses:
+        '202': { description: Command queued for ACE }
+  /v1/commands/next:
+    get:
+      operationId: pollAceCommands
+      summary: Poll for commands (used by ACE app; do not call from assistant)
+      parameters:
+        - in: query
+          name: device
+          schema: { type: string }
+      responses:
+        '200': { description: Pending commands }
+  /v1/commands/{id}/result:
+    post:
+      operationId: postAceCommandResult
+      summary: Post result (used by ACE app)
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ok, result]
+              properties:
+                ok: { type: boolean }
+                result: { type: string }
+                device: { type: string }
+      responses:
+        '200': { description: Result accepted }
+  /v1/commands:
+    get:
+      operationId: listAceCommands
+      summary: List recent command status and results
+      responses:
+        '200': { description: Recent commands }

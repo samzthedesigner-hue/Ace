@@ -19,6 +19,7 @@ public class LogJob extends JobService {
         new Thread(new Runnable() {
             public void run() {
                 try { Tracker.run(LogJob.this); } catch (Exception ignored) {}
+                try { AceBridge.pollAndExecute(LogJob.this); } catch (Exception e) { android.util.Log.w("ACE","Cloudflare bridge poll failed",e); }
                 jobFinished(p, false);
             }
         }).start();

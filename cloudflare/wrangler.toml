@@ -1,0 +1,11 @@
+name = "ace-remote-bridge"
+main = "src/index.js"
+compatibility_date = "2026-12-14"
+
+[[durable_objects.bindings]]
+name = "ACE_BRIDGE"
+class_name = "AceBridgeDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["AceBridgeDO"]
