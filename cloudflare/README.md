@@ -28,3 +28,10 @@ This Worker is the remote-control backend. It authenticates remote API clients, 
 - `GET /v1/commands` — remote client reads recent command state/results.
 
 This source is ready to deploy, but adding it to GitHub does not deploy it into the user's Cloudflare account or automatically register a ChatGPT Action. Those external account steps are required before remote access becomes live.
+
+## Supabase training telemetry
+The Worker also proxies Supabase job/event reads and accepts ACE-originated telemetry. See [SETUP.md](SETUP.md) for the complete deployment sequence, Worker secrets, Supabase schema, and Kaggle Secrets.
+
+Configure Worker secrets `ACE_KAGGLE_INGEST_TOKEN`, `SUPABASE_URL`, and `SUPABASE_SERVICE_ROLE_KEY` in addition to `ACE_BRIDGE_TOKEN`. Do not put the Supabase service-role key in the Android app. Kaggle must have `ACE_JOB_TOKEN` matching the Worker ingest token and, when needed, `HF_TOKEN` for private datasets.
+
+ACE now synchronises jobs/events from the Worker into its local SQLite database using the **SYNC TRAINING DATA FROM SUPABASE** action.

@@ -50,13 +50,11 @@ jobs:
         run: echo "ACE_SIGNING_MODE=debug-fallback" >> "$GITHUB_ENV"
 
       - name: Build standalone release APK
-        env:
-          ACE_STORE_FILE: ${{ runner.temp }}/ace-release.jks
         run: |
           if [ "$ACE_SIGNING_MODE" = "production" ]; then
-            gradle --no-daemon :app:assembleRelease
+            ACE_STORE_FILE="$RUNNER_TEMP/ace-release.jks" gradle --no-daemon :app:assembleRelease
           else
-            gradle --no-daemon -PaceCiDebugSigning=true :app:assembleRelease
+            env -u ACE_STORE_FILE gradle --no-daemon -PaceCiDebugSigning=true :app:assembleRelease
           fi
           mkdir -p release
           cp app/build/outputs/apk/release/app-release.apk release/ACE.apk

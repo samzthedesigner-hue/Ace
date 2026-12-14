@@ -75,3 +75,31 @@ paths:
       summary: List recent command status and results
       responses:
         '200': { description: Recent commands }
+
+  /v1/jobs:
+    get:
+      operationId: listAceTrainingJobs
+      summary: Retrieve recent training jobs from Supabase through ACE backend
+      responses:
+        '200': { description: Training jobs }
+  /v1/events:
+    get:
+      operationId: listAceTrainingEvents
+      summary: Retrieve training logs, metrics, errors and lifecycle events
+      parameters:
+        - in: query
+          name: after
+          schema: { type: string, format: date-time }
+      responses:
+        '200': { description: Training telemetry events }
+  /v1/jobs/{run}/events:
+    get:
+      operationId: getAceTrainingJobEvents
+      summary: Retrieve telemetry for one training run
+      parameters:
+        - in: path
+          name: run
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Events for the selected training run }

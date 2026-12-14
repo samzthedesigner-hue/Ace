@@ -70,10 +70,4 @@ public class Api {
         String user=Vault.prefs(c).getString("kernel_owner",Vault.get(c,"user")); String slug=Vault.prefs(c).getString("kernel_slug","ace-training");
         String result=kaggle(c,"kernels/status?userName="+java.net.URLEncoder.encode(user,"UTF-8")+"&kernelSlug="+java.net.URLEncoder.encode(slug,"UTF-8"),null); try{Supabase.recordJob(c,user+"/"+slug,"STATUS",result);}catch(Exception sync){android.util.Log.w("ACE","Supabase status sync unavailable",sync);} return result;
     }
-    static File download(Context c) throws Exception {
-        String repo=Vault.get(c,"repo"); if(repo.length()==0)throw new IOException("Set the Hugging Face repository in Keys.");
-        File done=new File(c.getFilesDir(),"ace-q4.gguf"), part=new File(c.getFilesDir(),"ace-q4.part"); if(done.exists())return done;
-        URL url=new URL("https://huggingface.co/"+repo+"/resolve/main/ace-q4.gguf"); String token=Vault.get(c,"hf");
-        for(int hop=0;hop<5;hop++){ HttpURLConnection h=(HttpURLConnection)url.openConnection(); h.setInstanceFollowRedirects(false); h.setConnectTimeout(30000);h.setReadTimeout(60000); if(url.getHost().equals("huggingface.co")&&token.length()>0)h.setRequestProperty("Authorization","Bearer "+token); long have=part.length();if(have>0)h.setRequestProperty("Range","bytes="+have+"-");int code=h.getResponseCode();if(code>=300&&code<400){url=new URL(url,h.getHeaderField("Location"));continue;}if(code!=200&&code!=206)throw new IOException("Hugging Face HTTP "+code);long size=h.getContentLength();long expected=size<0?-1:(code==206?have+size:size);copy(h.getInputStream(),new FileOutputStream(part,code==206));if(expected>0&&part.length()<expected)throw new IOException("Download interrupted; tap again to resume.");if(!part.renameTo(done))throw new IOException("Could not save downloaded artifact.");return done;}throw new IOException("Too many redirects.");
-    }
 }
