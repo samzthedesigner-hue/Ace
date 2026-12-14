@@ -61,7 +61,7 @@ public class Api {
         String user=Vault.get(c,"user"); if(user.length()==0) throw new IOException("Enter your Kaggle username in Keys.");
         File f=trainingFile(c); String slug="ace-"+f.getName().toLowerCase().replaceAll("[^a-z0-9]+","-"); if(slug.length()>50)slug=slug.substring(0,50); if(slug.length()<6)slug="ace-training";
         String source=read(new FileInputStream(f)); if(source.trim().length()==0) throw new IOException("The selected training.py file is empty.");
-        String runner=KaggleBootstrap.compose(source,RemoteSources.list(c));
+        String runner=KaggleHfAdapter.compose(source,RemoteSources.list(c),HuggingFaceDatasets.selected(c));
         JSONObject j=new JSONObject().put("slug",user+"/"+slug).put("newTitle","ACE training — "+f.getName()).put("text",runner).put("language","python").put("kernelType","script").put("isPrivate",true).put("enableGpu",false).put("machineShape","").put("enableInternet",true).put("datasetDataSources",new JSONArray(datasets(c)));
         String response=kaggle(c,"kernels/push",j); try{Supabase.recordJob(c,user+"/"+slug,"SUBMITTED",response);}catch(Exception sync){android.util.Log.w("ACE","Supabase job sync unavailable",sync);} Vault.prefs(c).edit().putString("kernel_slug",slug).putString("kernel_owner",user).putLong("lastPush",System.currentTimeMillis()).putBoolean("active",true).apply();
         return "Submitted imported training file to Kaggle with GPU disabled.\n"+response;
