@@ -1,8 +1,6 @@
 name: Build and publish ACE APK
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -15,10 +13,9 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
-      - name: Reassemble and expand ACE source archive
+      - name: Verify and expand ACE source archive
         run: |
-          cat ace-project.tar.xz.part* > ace-project.tar.xz.b64
-          base64 --decode ace-project.tar.xz.b64 > ace-project.tar.xz
+          test -f ace-project.tar.xz
           tar -xJf ace-project.tar.xz -C .
 
       - name: Set up Java
