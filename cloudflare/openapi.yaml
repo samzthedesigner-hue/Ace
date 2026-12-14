@@ -19,25 +19,6 @@ paths:
       summary: Check whether ACE bridge backend is reachable
       responses:
         '200': { description: Bridge health }
-  /v1/commands:
-    post:
-      operationId: sendAceCommand
-      summary: Queue an authorised action for the ACE app to execute
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [action]
-              properties:
-                action:
-                  type: string
-                  enum: [check_status, submit_training, get_logs]
-                payload:
-                  type: object
-      responses:
-        '202': { description: Command queued for ACE }
   /v1/commands/next:
     get:
       operationId: pollAceCommands
@@ -71,6 +52,24 @@ paths:
       responses:
         '200': { description: Result accepted }
   /v1/commands:
+    post:
+      operationId: sendAceCommand
+      summary: Queue an authorised action for the ACE app to execute
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action:
+                  type: string
+                  enum: [check_status, submit_training, get_logs]
+                payload:
+                  type: object
+      responses:
+        '202': { description: Command queued for ACE }
     get:
       operationId: listAceCommands
       summary: List recent command status and results
