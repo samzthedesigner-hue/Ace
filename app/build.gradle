@@ -24,8 +24,13 @@ android {
         debug { applicationIdSuffix '.debug' }
         release {
             minifyEnabled false
-            // Production signing is enabled only when CI supplies a private keystore.
-            if (System.getenv('ACE_STORE_FILE') != null) signingConfig signingConfigs.production
+            if (System.getenv('ACE_STORE_FILE') != null) {
+                signingConfig signingConfigs.production
+            } else if (project.findProperty('aceCiDebugSigning') == 'true') {
+                // Produces an installable standalone APK for preview distribution.
+                // Configure the stable production keystore for upgrade-compatible releases.
+                signingConfig signingConfigs.debug
+            }
         }
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_11; targetCompatibility JavaVersion.VERSION_11 }
