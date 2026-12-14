@@ -28,3 +28,12 @@ The complete Android source is committed directly in this repository: Gradle con
 Configure these Actions secrets for a production-signed APK: `ACE_KEYSTORE_BASE64`, `ACE_STORE_PASSWORD`, `ACE_KEY_ALIAS`, and `ACE_KEY_PASSWORD`. Without them, CI builds an installable debug preview, not a production release.
 
 ACE is infrastructure, not the NOESIS cognitive architecture. A successful Android build does not prove live Kaggle, Hugging Face write, or Supabase operations; those require real credentials and integration tests.
+
+## App-managed remote source URLs
+
+The Data Sources panel accepts direct HTTPS file or API download URLs, one per line. These URLs are saved in ACE separately from the imported `training.py`. On Submit, ACE creates a transient Kaggle execution wrapper containing the untouched imported source plus a source manifest. Kaggle downloads each URL to `/kaggle/working/ace_sources` before executing the user's file. The wrapper exposes:
+- `ACE_DATA_ROOT`: local directory containing fetched source files
+- `ACE_DATA_MANIFEST`: JSON manifest with source URL, saved path and response metadata
+- `ACE_SOURCE_FILES`: JSON list of downloaded file paths
+
+The imported `training.py` is not edited or replaced in ACE storage. It runs after acquisition in the same Python process. The training file must consume the supplied directory/manifest if it needs the downloaded material; ACE cannot infer a model's data schema. Use direct downloadable file/API endpoints, not general website homepages. HTTPS is required. Kaggle internet access must be enabled for remote acquisition to work; Kaggle's public API behaviour and account settings can constrain this. If Kaggle runs with internet disabled, external URL acquisition will fail. Kaggle's API kernel metadata natively supports Kaggle dataset slugs, not arbitrary URL data-source entries; ACE therefore uses a pre-execution fetch adapter rather than pretending URLs are Kaggle dataset IDs.
