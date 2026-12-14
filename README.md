@@ -23,6 +23,8 @@ The app includes discovery references for Hugging Face Datasets, Common Corpus, 
 
 ## Build and signing
 
-GitHub Actions expands the committed source package into the repository workspace, commits the actual Android/Gradle source files to `main`, then builds the app. Configure these Actions secrets for a production-signed APK: `ACE_KEYSTORE_BASE64`, `ACE_STORE_PASSWORD`, `ACE_KEY_ALIAS`, and `ACE_KEY_PASSWORD`. Without them, CI builds an installable debug preview, not a production release.
+The complete Android source is committed directly in this repository: Gradle configuration, manifest, Java application classes, app icon/theme resources and Supabase integration notes. GitHub Actions builds an APK on pushes to `main`.
+
+Configure these Actions secrets for a production-signed APK: `ACE_KEYSTORE_BASE64`, `ACE_STORE_PASSWORD`, `ACE_KEY_ALIAS`, and `ACE_KEY_PASSWORD`. Without them, CI builds an installable debug preview, not a production release.
 
 ACE is infrastructure, not the NOESIS cognitive architecture. A successful Android build does not prove live Kaggle, Hugging Face write, or Supabase operations; those require real credentials and integration tests.
