@@ -12,15 +12,16 @@ jobs:
       ACE_KEYSTORE_BASE64: ${{ secrets.ACE_KEYSTORE_BASE64 }}
     steps:
       - uses: actions/checkout@v4
-      - name: Expand committed Android source package
+      - name: Expand committed Android source package into repository
         run: |
-          test -s ace-code-files.zip
-          unzip -oq ace-code-files.zip -d .
-          rm ace-code-files.zip
+          test -s ace-code-files.tar.gz
+          tar -xzf ace-code-files.tar.gz
+          rm ace-code-files.tar.gz
+          rm -f BUILD_TRIGGER.txt
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
-          git commit -m "Add ACE Android source files" || echo "No source changes to commit"
+          git commit -m "Add ACE Android source files"
           git push origin HEAD:main
       - uses: actions/setup-java@v4
         with:
