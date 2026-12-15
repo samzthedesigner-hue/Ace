@@ -20,7 +20,9 @@ and saves the backend address and a private ACE key in the Vault.
 Notebook tab: paste or import files, mark the entry file with the star, choose
 CPU / T4 / P100, press Run. The entry file is sent unchanged; other files are placed beside it.
 Datasets are listed in the JSON file named by the ACE_MANIFEST environment variable.
-Each Run is its own Kaggle job, so a CPU notebook and a GPU notebook can run together.
+Each Run is its own Kaggle job. The Runs detail screen streams captured output by polling
+new events every 2.5 seconds; Kaggle status is refreshed every 8 seconds. Kaggle output
+forwarding batches up to 5 lines or 2 seconds, whichever comes first.
 
 ## Docs
 docs/API.md describes every endpoint and operation. docs/TESTING.md lists the 15 checks.
@@ -115,7 +117,8 @@ Legend: TESTED = run against a local copy of the backend with a real run of the 
 7  Script executes unchanged                TESTED (sha256 checked, bytes identical)
 8  Kaggle sends telemetry                   TESTED (log, metric, checkpoint, output events)
 9  Backend stores telemetry                 TESTED (events read back from the database)
-10 App retrieves records                    LIVE  Runs tab > Sync now
+10 App retrieves records                    TESTED (per-run incremental event cursor); LIVE (device)
+   Runs detail view polls new log/metric events every 2.5s and Kaggle status every 8s
 11 App stores in SQLite                     LIVE  turn on airplane mode: history stays
 12 App shows history                        LIVE
 13 Duplicates handled                       TESTED (repeated event key ignored)
@@ -373,8 +376,8 @@ try:
             except ValueError: pass
         if re.search(r"saved|checkpoint", line, re.I) and time.time() - lastck > 30:
             send("checkpoint", {"line": line[:300]}); lastck = time.time()
-        if len(lines) >= 20 or time.time() - last > 15 or "PAUSED" in line:
-            send("log", {"lines": lines}); lines, last = [], time.time()
+        if len(lines) >= 5 or time.time() - last >= 2 or "PAUSED" in line:
+            send("log", {"lines": lines, "phase": PHASE}); lines, last = [], time.time()
     if lines:
         send("log", {"lines": lines})
     code = p.wait()
@@ -1202,6 +1205,14 @@ public class Db extends SQLiteOpenHelper {
         return n;
     }
 
+    long lastEvent(String runId) {
+        Cursor c = getReadableDatabase().rawQuery(
+                "select max(id) from events where run_id=?", new String[]{runId});
+        long n = c.moveToFirst() ? c.getLong(0) : 0;
+        c.close();
+        return n;
+    }
+
     List<JSONObject> runs() throws Exception {
         List<JSONObject> out = new ArrayList<JSONObject>();
         Cursor c = getReadableDatabase().rawQuery(
@@ -1271,6 +1282,16 @@ public class MainActivity extends Activity {
     private File openFile;
     private int tab = 0;
     private final Handler timer = new Handler();
+    private final Handler liveHandler = new Handler();
+    private String activeRunId = "";
+    private AlertDialog activeRunDialog;
+    private TextView activeRunTitle, activeRunLog;
+    private ProgressBar activeRunProgress;
+    private boolean activeRunBusy = false;
+    private long lastLiveStatusPoll = 0;
+    private final Runnable liveRefresh = new Runnable() {
+        public void run() { refreshActiveRun(); }
+    };
     private final Runnable tick = new Runnable() {
         public void run() {
             if (tab == 2 && Vault.get(MainActivity.this, "key").length() > 0) sync();
@@ -1836,21 +1857,23 @@ public class MainActivity extends Activity {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(32, 16, 32, 0);
-        int pct = Db.get(this).progress(id);
-        if (pct >= 0) {
-            ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-            bar.setMax(100);
-            bar.setProgress(pct);
-            box.addView(bar);
-        }
-        TextView log = new TextView(this);
-        log.setText(Db.get(this).log(id));
-        log.setTextIsSelectable(true);
+        activeRunTitle = new TextView(this);
+        activeRunTitle.setTextSize(15);
+        box.addView(activeRunTitle);
+        activeRunProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        activeRunProgress.setMax(100);
+        box.addView(activeRunProgress);
+        activeRunLog = new TextView(this);
+        activeRunLog.setTextIsSelectable(true);
+        activeRunLog.setTypeface(android.graphics.Typeface.MONOSPACE);
+        activeRunLog.setTextSize(11);
         ScrollView logScroll = new ScrollView(this);
-        logScroll.addView(log);
-        box.addView(logScroll);
-        AlertDialog.Builder b = new AlertDialog.Builder(this).setTitle(r.getString("status")
-                + (pct >= 0 ? "  " + pct + "%" : "")).setView(box).setNegativeButton("Close", null);
+        logScroll.setFillViewport(true);
+        logScroll.addView(activeRunLog);
+        box.addView(logScroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+        AlertDialog.Builder b = new AlertDialog.Builder(this).setTitle("Live Kaggle run")
+                .setView(box).setNegativeButton("Close", null);
         if (r.getString("status").equals("pending_approval")) {
             b.setPositiveButton("Approve", decide("approve", id));
             b.setNeutralButton("Reject", decide("reject", id));
@@ -1865,7 +1888,83 @@ public class MainActivity extends Activity {
                 }
             });
         }
-        b.show();
+        activeRunId = id;
+        lastLiveStatusPoll = 0;
+        activeRunDialog = b.create();
+        activeRunDialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            public void onDismiss(DialogInterface d) {
+                liveHandler.removeCallbacks(liveRefresh);
+                activeRunId = "";
+                activeRunDialog = null;
+                activeRunTitle = null;
+                activeRunLog = null;
+                activeRunProgress = null;
+            }
+        });
+        activeRunDialog.show();
+        liveHandler.post(liveRefresh);
+    }
+
+    private void refreshActiveRun() {
+        final String id = activeRunId;
+        if (id.length() == 0 || activeRunDialog == null || !activeRunDialog.isShowing()) return;
+        if (activeRunBusy) {
+            liveHandler.postDelayed(liveRefresh, 2000);
+            return;
+        }
+        activeRunBusy = true;
+        new Thread(new Runnable() {
+            public void run() {
+                String logText = "";
+                String runStatus = "unknown";
+                int pct = -1;
+                String error = "";
+                try {
+                    Db db = Db.get(MainActivity.this);
+                    JSONArray events = (JSONArray) Api.call(MainActivity.this, "events",
+                            new JSONObject().put("run_id", id).put("after", db.lastEvent(id)));
+                    for (int i = 0; i < events.length(); i++) db.saveEvent(events.getJSONObject(i));
+                    if (System.currentTimeMillis() - lastLiveStatusPoll >= 8000) {
+                        JSONObject fresh = (JSONObject) Api.call(MainActivity.this, "status",
+                                new JSONObject().put("run_id", id));
+                        db.saveRun(fresh);
+                        runStatus = fresh.optString("status", "unknown");
+                        lastLiveStatusPoll = System.currentTimeMillis();
+                    } else {
+                        for (JSONObject saved : db.runs()) {
+                            if (saved.optString("id").equals(id)) {
+                                runStatus = saved.optString("status", "unknown");
+                                break;
+                            }
+                        }
+                    }
+                    pct = db.progress(id);
+                    logText = db.log(id);
+                } catch (Exception e) {
+                    error = Api.explain(e);
+                }
+                final String output = logText;
+                final String state = runStatus;
+                final int progress = pct;
+                final String problem = error;
+                runOnUiThread(new Runnable() {
+                    public void run() {
+                        activeRunBusy = false;
+                        if (!id.equals(activeRunId) || activeRunDialog == null
+                                || !activeRunDialog.isShowing()) return;
+                        if (activeRunTitle != null) activeRunTitle.setText("Kaggle: " + state
+                                + (progress >= 0 ? "  •  " + progress + "%" : "")
+                                + (problem.length() > 0 ? "\n" + problem : ""));
+                        if (activeRunProgress != null) {
+                            activeRunProgress.setVisibility(progress >= 0 ? View.VISIBLE : View.GONE);
+                            if (progress >= 0) activeRunProgress.setProgress(progress);
+                        }
+                        if (activeRunLog != null && output.length() > 0) activeRunLog.setText(output);
+                        liveHandler.postDelayed(liveRefresh, 2500);
+                    }
+                });
+            }
+        }).start();
     }
 
     private DialogInterface.OnClickListener decide(final String op, final String id) {
