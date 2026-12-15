@@ -43,7 +43,25 @@ Base: https://ace.<your-subdomain>.workers.dev (Cloudflare Worker + D1; optional
   1 hour and are refreshed with a rotating refresh token.
 - Kaggle telemetry: per-run token (HMAC of the run ID); it can only write that run's events.
 
-## Endpoints
+## REST API (agent key or OAuth bearer token)
+- OpenAPI schema: GET /openapi.json (public schema; API operations still require authentication).
+- GET /v1/runs
+- GET /v1/runs/{run_id}
+- GET /v1/runs/{run_id}/events?after={event_id}
+- GET /v1/events?after={event_id}&run_id={optional}
+- GET /v1/scripts
+- GET /v1/scripts/{id}
+- POST /v1/scripts with JSON {"name":"training.py","content":"..."}
+- GET /v1/datasets?search={query}
+- GET /v1/datasets/domains
+- GET /v1/datasets/from-models?search={query}
+- POST /v1/runs with JSON {"script_id":"...","datasets":[{"type":"hf","id":"org/dataset"}],"hardware":"cpu","files":{},"max_gb":10}
+- Send credentials as `Authorization: Bearer <ACE agent key or OAuth access token>`.
+- Create an agent key in ACE using **Create agent key**. Agent keys have the scopes listed below and can be revoked under Connected agents. OAuth tokens are also accepted.
+- Agent training submissions are created as `pending_approval`; the owner must approve them in ACE.
+- Successful responses use a `data` property. Errors use `error` and an appropriate HTTP status.
+
+## Existing endpoints (preserved)
 - GET /health
 - POST /api      body {"op": "...", "args": {...}}  -> {"result": ...}
 - POST /mcp      MCP JSON-RPC (initialize, ping, tools/list, tools/call)
@@ -764,12 +782,85 @@ async function register(req, env) {
     response_types: ["code"] }, 201);
 }
 
+async function rest(req, env, who, origin) {
+  const u = new URL(req.url), p = u.pathname;
+  const data = async (opName, args = {}) => J({ data: await call(env, who, opName, args, origin) });
+  if (req.method === "GET" && p === "/v1/runs") return data("runs");
+  if (req.method === "GET" && p === "/v1/events") return data("events", {
+    after: Number(u.searchParams.get("after")) || 0,
+    run_id: u.searchParams.get("run_id") || ""
+  });
+  if (req.method === "GET" && p === "/v1/scripts") return data("scripts");
+  if (req.method === "GET" && p === "/v1/datasets/domains") return data("domains");
+  if (req.method === "GET" && p === "/v1/datasets") return data("search_datasets", {
+    q: u.searchParams.get("search") || ""
+  });
+  if (req.method === "GET" && p === "/v1/datasets/from-models") return data("datasets_from_models", {
+    q: u.searchParams.get("search") || ""
+  });
+  let m = p.match(/^\/v1\/runs\/([^/]+)(\/events)?$/);
+  if (req.method === "GET" && m) {
+    const run_id = decodeURIComponent(m[1]);
+    return m[2] ? data("events", { run_id, after: Number(u.searchParams.get("after")) || 0 })
+      : data("status", { run_id });
+  }
+  m = p.match(/^\/v1\/scripts\/([^/]+)$/);
+  if (req.method === "GET" && m) return data("script", { id: decodeURIComponent(m[1]) });
+  if (req.method === "POST" && p === "/v1/scripts") {
+    const b = await req.json();
+    return J({ data: await call(env, who, "save_script", b, origin) }, 201);
+  }
+  if (req.method === "POST" && p === "/v1/runs") {
+    const b = await req.json();
+    return J({ data: await call(env, who, "submit", b, origin) }, 202);
+  }
+  return J({ error: "not found" }, 404);
+}
+
+const openapi = origin => ({
+  openapi: "3.1.0",
+  info: { title: "ACE REST API", version: "1.0.0", description: "Authenticated REST access to ACE. Agent submissions remain pending owner approval." },
+  servers: [{ url: origin }],
+  components: { securitySchemes: { bearerAuth: { type: "http", scheme: "bearer", bearerFormat: "ACE agent or OAuth access token" } },
+    schemas: { ScriptInput: { type: "object", required: ["name", "content"], properties: {
+      name: { type: "string" }, content: { type: "string" } } },
+      RunInput: { type: "object", required: ["script_id", "datasets"], properties: {
+        script_id: { type: "string" }, datasets: { type: "array", items: { type: "object", required: ["type", "id"],
+          properties: { type: { type: "string", enum: ["hf", "kaggle", "url"] }, id: { type: "string" } } } },
+        hardware: { type: "string", enum: ["cpu", "t4", "p100"] }, files: { type: "object" },
+        max_gb: { type: "number" }, run_id: { type: "string" } } } } },
+  security: [{ bearerAuth: [] }],
+  paths: {
+    "/v1/runs": { get: { summary: "List recent training runs", responses: { "200": { description: "Runs" } } },
+      post: { summary: "Submit a training run (agent requests require owner approval)", requestBody: { required: true,
+        content: { "application/json": { schema: { "$ref": "#/components/schemas/RunInput" } } } },
+        responses: { "202": { description: "Accepted or awaiting approval" } } } },
+    "/v1/runs/{run_id}": { get: { summary: "Get run status and details", parameters: [{ name: "run_id", in: "path", required: true, schema: { type: "string" } }],
+      responses: { "200": { description: "Run" }, "404": { description: "Not found" } } } },
+    "/v1/runs/{run_id}/events": { get: { summary: "Get events for a run", parameters: [{ name: "run_id", in: "path", required: true, schema: { type: "string" } }, { name: "after", in: "query", schema: { type: "integer" } }],
+      responses: { "200": { description: "Run events" } } } },
+    "/v1/events": { get: { summary: "List events", parameters: [{ name: "after", in: "query", schema: { type: "integer" } }, { name: "run_id", in: "query", schema: { type: "string" } }],
+      responses: { "200": { description: "Events" } } } },
+    "/v1/scripts": { get: { summary: "List scripts", responses: { "200": { description: "Scripts" } } },
+      post: { summary: "Save a script", requestBody: { required: true, content: { "application/json": { schema: { "$ref": "#/components/schemas/ScriptInput" } } } },
+        responses: { "201": { description: "Script saved" } } } },
+    "/v1/scripts/{id}": { get: { summary: "Get a script", parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+      responses: { "200": { description: "Script" }, "404": { description: "Not found" } } } },
+    "/v1/datasets": { get: { summary: "Search Hugging Face datasets", parameters: [{ name: "search", in: "query", schema: { type: "string" } }],
+      responses: { "200": { description: "Dataset matches" } } } },
+    "/v1/datasets/domains": { get: { summary: "List dataset catalogue domains", responses: { "200": { description: "Domains" } } } },
+    "/v1/datasets/from-models": { get: { summary: "Find datasets referenced by models", parameters: [{ name: "search", in: "query", schema: { type: "string" } }],
+      responses: { "200": { description: "Datasets" } } } }
+  }
+});
+
 export default {
   async fetch(req, env) {
     const u = new URL(req.url), path = u.pathname, origin = u.origin;
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
     try {
       if (path === "/health") return J({ ok: true });
+      if (path === "/openapi.json" && req.method === "GET") return J(openapi(origin), 200, { "cache-control": "public, max-age=300" });
       if (path.startsWith("/.well-known/oauth-protected-resource")) return J({
         resource: origin + "/mcp", authorization_servers: [origin],
         bearer_methods_supported: ["header"], scopes_supported: SCOPES });
@@ -781,8 +872,7 @@ export default {
       if (path === "/register" && req.method === "POST") return await register(req, env);
       if (path === "/authorize") return await authorize(req, env, origin);
       if (path === "/token" && req.method === "POST") return await token(req, env);
-      if (req.method !== "POST") return J({ error: "method not allowed" }, 405);
-      if (path === "/ingest") return await ingest(req, env);
+      if (path === "/ingest" && req.method === "POST") return await ingest(req, env);
       let who;
       try { who = await auth(req, env); }
       catch (e) {
@@ -790,11 +880,12 @@ export default {
           { "www-authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"` });
         throw e;
       }
-      if (path === "/mcp") return await mcp(req, env, who, origin);
-      if (path === "/api") {
+      if (path === "/mcp" && req.method === "POST") return await mcp(req, env, who, origin);
+      if (path === "/api" && req.method === "POST") {
         const { op: name, args } = await req.json();
         return J({ result: await call(env, who, name, args, origin) });
       }
+      if (path.startsWith("/v1/")) return await rest(req, env, who, origin);
       return J({ error: "not found" }, 404);
     } catch (e) {
       return J({ error: e.message }, e.status || 500);
