@@ -11,7 +11,25 @@ Base: https://ace.<your-subdomain>.workers.dev (Cloudflare Worker + D1; optional
   1 hour and are refreshed with a rotating refresh token.
 - Kaggle telemetry: per-run token (HMAC of the run ID); it can only write that run's events.
 
-## Endpoints
+## REST API (agent key or OAuth bearer token)
+- OpenAPI schema: GET /openapi.json (public schema; API operations still require authentication).
+- GET /v1/runs
+- GET /v1/runs/{run_id}
+- GET /v1/runs/{run_id}/events?after={event_id}
+- GET /v1/events?after={event_id}&run_id={optional}
+- GET /v1/scripts
+- GET /v1/scripts/{id}
+- POST /v1/scripts with JSON {"name":"training.py","content":"..."}
+- GET /v1/datasets?search={query}
+- GET /v1/datasets/domains
+- GET /v1/datasets/from-models?search={query}
+- POST /v1/runs with JSON {"script_id":"...","datasets":[{"type":"hf","id":"org/dataset"}],"hardware":"cpu","files":{},"max_gb":10}
+- Send credentials as `Authorization: Bearer <ACE agent key or OAuth access token>`.
+- Create an agent key in ACE using **Create agent key**. Agent keys have the scopes listed below and can be revoked under Connected agents. OAuth tokens are also accepted.
+- Agent training submissions are created as `pending_approval`; the owner must approve them in ACE.
+- Successful responses use a `data` property. Errors use `error` and an appropriate HTTP status.
+
+## Existing endpoints (preserved)
 - GET /health
 - POST /api      body {"op": "...", "args": {...}}  -> {"result": ...}
 - POST /mcp      MCP JSON-RPC (initialize, ping, tools/list, tools/call)
