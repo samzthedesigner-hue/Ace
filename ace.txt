@@ -486,25 +486,63 @@ async function kaggle(env, path, body) {
 }
 
 async function push(env, run, origin) {
+  let name = "";
+  let pushAccepted = false;
   try {
     const [s] = await all(env, "SELECT * FROM scripts WHERE id=?", run.script_id);
+    if (!s) throw new Fail("script not found: " + run.script_id, 404);
     const hw = run.config.hardware;
     const cfg = { run_id: run.id, ingest_url: origin + "/ingest", ingest_token: await sign(env, run.id),
       script_b64: b64(s.content), entry: s.name, sha256: s.sha256, datasets: run.datasets,
       files_b64: b64(JSON.stringify(run.config.files || {})), hardware: hw,
       max_gb: run.config.max_gb, hf_token: env.HF_TOKEN || "" };
-    const name = "ace-" + run.id.slice(0, 13);
-    await kaggle(env, "kernels/push", { slug: `${env.KAGGLE_USER}/${name}`, newTitle: name,
+    name = "ace-" + run.id.slice(0, 13);
+    const pushed = await kaggle(env, "kernels/push", { slug: `${env.KAGGLE_USER}/${name}`, newTitle: name,
       text: BOOT.replace("__CONFIG__", b64(JSON.stringify(cfg))), language: "python",
       kernelType: "script", isPrivate: true, enableInternet: true, enableGpu: hw !== "cpu",
       ...(HW[hw] && { machineShape: HW[hw] }),
       datasetDataSources: run.datasets.filter(d => d.type === "kaggle").map(d => d.id) });
+    pushAccepted = true;
+    await addEvent(env, run.id, "submission_accepted", {
+      kernel: name, kaggle_response: pushed, hardware: hw
+    });
     await setStatus(env, run.id, "queued", { kernel: name }, "submitting");
-    return { run_id: run.id, status: "queued" };
+    return { run_id: run.id, status: "queued", kernel: name, kaggle_response: pushed };
   } catch (e) {
+    // A timeout/database failure after Kaggle accepted the push must not be
+    // reported as a definite submission failure. Reconcile against Kaggle.
+    if (name && pushAccepted) {
+      try {
+        const k = await kaggle(env, `kernels/status?userName=${env.KAGGLE_USER}&kernelSlug=${name}`);
+        const state = String(k.status || "").toUpperCase();
+        const mapped = state === "RUNNING" ? "running" :
+          state === "QUEUED" ? "queued" :
+          state === "COMPLETE" ? "completed" :
+          (state === "ERROR" || state === "FAILED") ? "failed" :
+          /CANCEL/.test(state) ? "interrupted" : "submission_uncertain";
+        await setStatus(env, run.id, mapped, { kernel: name });
+        await addEvent(env, run.id, "submission_reconciled", {
+          kernel: name, kaggle_status: k.status || "unknown",
+          failure_message: k.failureMessage || k.failure_message || "",
+          original_error: e.message, push_accepted: true
+        });
+        if (mapped === "failed") await addEvent(env, run.id, "failed", {
+          kind: "kaggle_kernel", error: k.failureMessage || k.failure_message || "Kaggle reported ERROR",
+          source: "submission_reconciliation"
+        });
+        return { run_id: run.id, status: mapped, kernel: name, reconciled: true };
+      } catch (reconcileError) {
+        await setStatus(env, run.id, "submission_uncertain", { kernel: name });
+        await addEvent(env, run.id, "submission_uncertain", {
+          kernel: name, push_accepted: true, original_error: e.message,
+          reconciliation_error: reconcileError.message
+        });
+        return { run_id: run.id, status: "submission_uncertain", kernel: name };
+      }
+    }
     await setStatus(env, run.id, "submit_failed");
     const kind = /401|403|unauthor|forbidden|permission/i.test(e.message) ? "authentication" : "backend";
-    await addEvent(env, run.id, "failed", { error: e.message, kind });
+    await addEvent(env, run.id, "failed", { error: e.message, kind, phase: "kaggle_push" });
     throw e;
   }
 }
