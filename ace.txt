@@ -1971,16 +1971,17 @@ public class MainActivity extends Activity {
                         });
                     }
                 });
+            } else {
+                b.setPositiveButton("Run again", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        work(new Task() {
+                            public Object run() throws Exception {
+                                return Sync.resubmit(MainActivity.this, r, java.util.UUID.randomUUID().toString());
+                            }
+                        }, show);
+                    }
+                });
             }
-            b.setPositiveButton("Run again", new DialogInterface.OnClickListener() {
-                public void onClick(DialogInterface d, int w) {
-                    work(new Task() {
-                        public Object run() throws Exception {
-                            return Sync.resubmit(MainActivity.this, r, java.util.UUID.randomUUID().toString());
-                        }
-                    }, show);
-                }
-            });
         }
         activeRunId = id;
         lastLiveStatusPoll = 0;
@@ -2487,7 +2488,7 @@ public class Sync {
         for (int i = 0; i < runs.length(); i++) {
             JSONObject r = runs.getJSONObject(i);
             String s = r.getString("status");
-            if (s.equals("queued") || s.equals("running"))
+            if (s.equals("queued") || s.equals("running") || s.equals("submission_uncertain"))
                 r = (JSONObject) Api.call(c, "status",
                         new JSONObject().put("run_id", r.getString("id")));
             db.saveRun(r);
