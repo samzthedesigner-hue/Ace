@@ -1385,22 +1385,37 @@ public class MainActivity extends Activity {
     }
 
     private File[] nbFiles() {
-        File[] f = nbDir().listFiles();
-        if (f == null || f.length == 0) {
-            try { new File(nbDir(), "training.py").createNewFile(); } catch (IOException ignored) {}
-            f = nbDir().listFiles();
+        File dir = nbDir();
+        File[] listed = dir.listFiles();
+        List<File> regular = new ArrayList<File>();
+        if (listed != null) {
+            for (File f : listed) if (f.isFile()) regular.add(f);
         }
-        Arrays.sort(f);
-        return f;
+        if (regular.isEmpty()) {
+            File starter = new File(dir, "training.py");
+            if (starter.exists() && !starter.isFile()) starter = new File(dir, "main.py");
+            try {
+                if (!starter.exists()) starter.createNewFile();
+                if (starter.isFile()) regular.add(starter);
+            } catch (IOException e) {
+                throw new IllegalStateException("Cannot create a Python file in this notebook: " + e.getMessage());
+            }
+        }
+        if (regular.isEmpty())
+            throw new IllegalStateException("This notebook has no regular files. Use + file to create one.");
+        File[] files = regular.toArray(new File[regular.size()]);
+        Arrays.sort(files);
+        return files;
     }
 
     private String entryName() {
         String e = p().get("entry:" + nbName(), "");
-        return new File(nbDir(), e).exists() ? e : nbFiles()[0].getName();
+        File selected = e.length() == 0 ? null : new File(nbDir(), e);
+        return selected != null && selected.isFile() ? e : nbFiles()[0].getName();
     }
 
     private void saveFile() {
-        if (openFile == null || editor == null || !openFile.exists()) return;
+        if (openFile == null || editor == null || !openFile.isFile()) return;
         try {
             FileOutputStream o = new FileOutputStream(openFile);
             o.write(editor.getText().toString().getBytes("UTF-8"));
@@ -1412,7 +1427,7 @@ public class MainActivity extends Activity {
 
     private void notebookTab() throws Exception {
         final File[] files = nbFiles();
-        if (openFile == null || !openFile.exists() || !openFile.getParentFile().equals(nbDir()))
+        if (openFile == null || !openFile.isFile() || !openFile.getParentFile().equals(nbDir()))
             openFile = files[0];
         button("Notebook: " + nbName() + "  (change)", new Click() {
             public void click() { chooseNotebook(); }
@@ -1561,7 +1576,7 @@ public class MainActivity extends Activity {
         final JSONArray data = selected();
         final JSONObject extra = new JSONObject();
         for (File f : nbFiles()) {
-            if (f.getName().equals(entry) || f.length() > 200000) continue;
+            if (!f.isFile() || f.getName().equals(entry) || f.length() > 200000) continue;
             extra.put(f.getName(), Api.text(new FileInputStream(f)));
         }
         confirm("Run " + entry + " on " + HW_NAMES[hw] + " with " + data.length() + " datasets"
@@ -1569,9 +1584,12 @@ public class MainActivity extends Activity {
             public void click() {
                 work(new Task() {
                     public Object run() throws Exception {
+                        File entryFile = new File(nbDir(), entry);
+                        if (!entryFile.isFile())
+                            throw new IOException("Entry is not a regular file: " + entry);
                         JSONObject s = (JSONObject) Api.call(MainActivity.this, "save_script",
                                 new JSONObject().put("name", entry).put("content",
-                                        Api.text(new FileInputStream(new File(nbDir(), entry)))));
+                                        Api.text(new FileInputStream(entryFile))));
                         return Api.call(MainActivity.this, "submit", new JSONObject()
                                 .put("script_id", s.getString("id")).put("datasets", data)
                                 .put("hardware", HW[hw]).put("files", extra).put("max_gb", 10));
