@@ -554,7 +554,7 @@ const OPS = {
     "SELECT * FROM runs ORDER BY created_at DESC LIMIT 50")).map(fixRun)),
   status: op("status:read", { run_id: str }, async (env, a) => {
     let run = await getRun(env, a.run_id);
-    if (run.kernel && ["queued", "running"].includes(run.status)) {
+    if (run.kernel && ["queued", "running", "submission_uncertain"].includes(run.status)) {
       const k = await kaggle(env, `kernels/status?userName=${env.KAGGLE_USER}&kernelSlug=${run.kernel}`);
       const state = String(k.status || "").toUpperCase();
       run.kaggle = k.status;
@@ -566,7 +566,7 @@ const OPS = {
       } else if (state === "ERROR" || state === "FAILED") {
         run = await setStatus(env, run.id, "failed");
         await addEvent(env, run.id, "failed", {
-          kind: "kaggle_kernel", error: "Kaggle kernel ended with status " + k.status,
+          kind: "kaggle_kernel", error: k.failureMessage || k.failure_message || ("Kaggle kernel ended with status " + k.status),
           source: "kaggle_status"
         });
       } else if (/CANCEL/.test(state)) {
