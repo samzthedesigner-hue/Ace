@@ -359,7 +359,7 @@ try:
     p = subprocess.Popen([sys.executable, "-u", entry], env=env, cwd="/kaggle/working",
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     lines, last, tail, lastck = [], time.time(), [], 0
-    METRIC = re.compile(r"step\\s+(\\d+)\\s*/\\s*(\\d+).*?loss\\s*[:=]?\\s*([0-9.]+)", re.I)
+    METRIC = re.compile(r"step\s+(\d+)\s*/\s*(\d+).*?loss\s*[:=]?\s*([0-9.]+)", re.I)
     for line in p.stdout:
         print(line, end="", flush=True)
         line = line.rstrip()[:2000]
@@ -512,16 +512,32 @@ const OPS = {
   runs: op("history:read", {}, async env => (await all(env,
     "SELECT * FROM runs ORDER BY created_at DESC LIMIT 50")).map(fixRun)),
   status: op("status:read", { run_id: str }, async (env, a) => {
-    const run = await getRun(env, a.run_id);
+    let run = await getRun(env, a.run_id);
     if (run.kernel && ["queued", "running"].includes(run.status)) {
       const k = await kaggle(env, `kernels/status?userName=${env.KAGGLE_USER}&kernelSlug=${run.kernel}`);
+      const state = String(k.status || "").toUpperCase();
       run.kaggle = k.status;
-      if (/error|cancel/i.test(k.status)) {
-        run.status = "interrupted";
-        await setStatus(env, run.id, "interrupted");
+      if (state === "RUNNING" && run.status !== "running") {
+        run = await setStatus(env, run.id, "running");
+      } else if (state === "COMPLETE" && run.status !== "completed") {
+        run = await setStatus(env, run.id, "completed");
+        await addEvent(env, run.id, "completed", { source: "kaggle_status", kaggle_status: k.status });
+      } else if (state === "ERROR" || state === "FAILED") {
+        run = await setStatus(env, run.id, "failed");
+        await addEvent(env, run.id, "failed", {
+          kind: "kaggle_kernel", error: "Kaggle kernel ended with status " + k.status,
+          source: "kaggle_status"
+        });
+      } else if (/CANCEL/.test(state)) {
+        run = await setStatus(env, run.id, "interrupted");
+        await addEvent(env, run.id, "failed", {
+          kind: "kaggle_kernel", error: "Kaggle kernel was cancelled: " + k.status,
+          source: "kaggle_status"
+        });
       }
     }
-    return run; }),
+    return run;
+  }),
   events: op("logs:read", { run_id: str, after: num }, async (env, a) =>
     (await all(env, `SELECT * FROM events WHERE id>? ${a.run_id ? "AND run_id=?" : ""} ORDER BY id LIMIT 200`,
       ...[Number(a.after) || 0, ...(a.run_id ? [a.run_id] : [])]))
