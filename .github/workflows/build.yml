@@ -14,30 +14,24 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
-      - name: Unpack ace.txt, create signing key once, commit
+      - name: Unpack ACE source and validate signing key
         run: |
           python3 - <<'PY'
           import os, re
-          text = open('ace.txt', encoding='utf-8-sig').read().replace('\r\n', '\n')
-          parts = re.split(r'^===== FILE: (.+?) =====\n', text, flags=re.M)
+          text = open('ace.txt', encoding='utf-8-sig').read().replace('\\r\\n', '\\n')
+          parts = re.split(r'^===== FILE: (.+?) =====\\n', text, flags=re.M)
           for path, body in zip(parts[1::2], parts[2::2]):
               if path.startswith('.github'): continue
               os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
               open(path, 'w', encoding='utf-8').write(body)
           PY
           if [ ${#SIGNING_PASSWORD} -lt 16 ]; then
-            echo "::error::Add a SIGNING_PASSWORD secret of 16+ characters"; exit 1
+            echo "::error::SIGNING_PASSWORD must be at least 16 characters"; exit 1
           fi
-          if [ ! -f release.keystore ]; then
-            keytool -genkeypair -keystore release.keystore -storetype PKCS12 -alias ace \
-              -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=ACE" \
-              -storepass:env SIGNING_PASSWORD -keypass:env SIGNING_PASSWORD
+          if [ ! -s release.keystore ]; then
+            echo "::error::release.keystore is missing from the repository; refusing to generate a different signing identity"; exit 1
           fi
-          git config user.name github-actions
-          git config user.email actions@github.com
-          git add -A
-          git commit -m "Unpack ace.txt" || true
-          git push
+          keytool -list -keystore release.keystore -storetype PKCS12 -alias ace -storepass:env SIGNING_PASSWORD
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: '8.9' }
       - run: gradle assembleRelease
