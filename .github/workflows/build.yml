@@ -18,8 +18,8 @@ jobs:
         run: |
           python3 - <<'PY'
           import os, re
-          text = open('ace.txt', encoding='utf-8-sig').read().replace('\\r\\n', '\\n')
-          parts = re.split(r'^===== FILE: (.+?) =====\\n', text, flags=re.M)
+          text = open('ace.txt', encoding='utf-8-sig').read().replace('\r\n', '\n')
+          parts = re.split(r'^===== FILE: (.+?) =====\n', text, flags=re.M)
           for path, body in zip(parts[1::2], parts[2::2]):
               if path.startswith('.github'): continue
               os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
