@@ -1,0 +1,47 @@
+name: Build ACE
+on:
+  push:
+    paths: ['ace.txt', '.github/workflows/build.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    env:
+      SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - name: Unpack ace.txt, create signing key once, commit
+        run: |
+          python3 - <<'PY'
+          import os, re
+          text = open('ace.txt', encoding='utf-8-sig').read().replace('\r\n', '\n')
+          parts = re.split(r'^===== FILE: (.+?) =====\n', text, flags=re.M)
+          for path, body in zip(parts[1::2], parts[2::2]):
+              if path.startswith('.github'): continue
+              os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+              open(path, 'w', encoding='utf-8').write(body)
+          PY
+          if [ ${#SIGNING_PASSWORD} -lt 16 ]; then
+            echo "::error::Add a SIGNING_PASSWORD secret of 16+ characters"; exit 1
+          fi
+          if [ ! -f release.keystore ]; then
+            keytool -genkeypair -keystore release.keystore -storetype PKCS12 -alias ace \
+              -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=ACE" \
+              -storepass:env SIGNING_PASSWORD -keypass:env SIGNING_PASSWORD
+          fi
+          git config user.name github-actions
+          git config user.email actions@github.com
+          git add -A
+          git commit -m "Unpack ace.txt" || true
+          git push
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - run: gradle assembleRelease
+      - run: cp app/build/outputs/apk/release/app-release.apk ace.apk
+      - run: gh release create "v${{ github.run_number }}" ace.apk --title "ACE ${{ github.run_number }}" --latest
+        env:
+          GH_TOKEN: ${{ github.token }}

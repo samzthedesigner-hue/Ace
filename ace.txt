@@ -1,0 +1,2251 @@
+===== FILE: README.md =====
+# ACE
+
+## Build the app (GitHub, from a phone browser)
+1. Repo Settings > Secrets and variables > Actions: add SIGNING_PASSWORD (16+ characters).
+2. Create .github/workflows/build.yml (paste the workflow) and upload ace.txt to the repo.
+3. When the Actions run finishes, download:
+   https://github.com/samzthedesigner-hue/Ace/releases/latest/download/ace.apk
+
+## Set up the backend (inside the app)
+Setup tab, fill the Vault, tap "Set up backend":
+- Cloudflare API token (needs: Workers Scripts Edit, D1 Edit, Account Settings Read)
+- Kaggle username + Kaggle API token
+- Hugging Face token
+- Optional backup: Supabase access token (and project ref if you have several projects)
+The app creates the database, uploads the Worker, stores your tokens as Worker secrets
+and saves the backend address and a private ACE key in the Vault.
+
+## Notebook
+Notebook tab: paste or import files, mark the entry file with the star, choose
+CPU / T4 / P100, press Run. The entry file is sent unchanged; other files are placed beside it.
+Datasets are listed in the JSON file named by the ACE_MANIFEST environment variable.
+Each Run is its own Kaggle job, so a CPU notebook and a GPU notebook can run together.
+
+## Docs
+docs/API.md describes every endpoint and operation. docs/TESTING.md lists the 15 checks.
+
+## Connect an AI (Claude, ChatGPT, others)
+Setup tab > "Allow an AI to connect" gives a one-time code and the address
+<backend>/mcp. Add it as a custom connector; on the sign-in page enter the code.
+Revoke any time under "Connected agents". AI training requests wait for your approval in Runs.
+===== FILE: docs/API.md =====
+# ACE backend API
+
+Base: https://ace.<your-subdomain>.workers.dev (Cloudflare Worker + D1; optional Supabase backup)
+
+## Authentication
+- Owner: `Authorization: Bearer <ACE key>` (created by the app, kept in its Vault).
+- Agent key: created in the app (30 days), stored only as a SHA-256 hash, revocable.
+- AI apps (OAuth 2.1 + PKCE S256): /.well-known/oauth-protected-resource,
+  /.well-known/oauth-authorization-server, POST /register, GET/POST /authorize, POST /token.
+  Approval needs a one-time pairing code (10 minutes) created in the app. Access tokens last
+  1 hour and are refreshed with a rotating refresh token.
+- Kaggle telemetry: per-run token (HMAC of the run ID); it can only write that run's events.
+
+## Endpoints
+- GET /health
+- POST /api      body {"op": "...", "args": {...}}  -> {"result": ...}
+- POST /mcp      MCP JSON-RPC (initialize, ping, tools/list, tools/call)
+- POST /ingest   Kaggle telemetry (per-run token)
+
+## Operations and scopes
+status:read    status {run_id}
+history:read   runs
+logs:read      events {run_id?, after}, sync {after}
+scripts:read   scripts, script {id}
+scripts:write  save_script {name, content}
+datasets:read  search_datasets {q}, browse {domain}, domains, datasets_from_models {q}
+train:submit   submit {script_id, datasets[], hardware cpu|t4|p100, files{}, max_gb, run_id?}
+               Agents: the run waits in pending_approval until the owner approves
+               (unless the key also has train:auto).
+owner only     approve, reject, pair, create_agent, agents, revoke_agent, upload_start,
+               upload_finish, backup_status, backup_now, restore, selftest
+
+Agents can never run shell commands or touch the phone's files: only the operations above exist.
+
+## Datasets
+{"type":"hf","id":"org/name"} | {"type":"kaggle","id":"user/slug"} | {"type":"url","id":"https://..."}
+Acquisition happens on Kaggle before the script starts. Hugging Face licence and gated status are
+recorded in a dataset_info event; gated datasets need an HF token with access.
+
+## Run statuses
+pending_approval, submitting, queued, running, completed, failed, dataset_failed,
+submit_failed, interrupted, rejected
+
+## Event types
+job_submitted, job_queued, progress, dataset_info, training_started, log, metric, checkpoint,
+output, completed, failed, dataset_failed.
+Failure events carry kind: training | dataset | authentication | backend.
+
+## What the training script sees
+Environment: ACE_RUN_ID, ACE_DATA_DIR, ACE_MANIFEST (JSON list with each dataset's local path),
+ACE_OUTPUT_DIR, ACE_HARDWARE. Print "step N/M ... loss X" or "ACE_METRIC {json}" to report metrics.
+Lines containing "saved" or "checkpoint" are recorded as checkpoint events.
+===== FILE: docs/TESTING.md =====
+# Verification checklist
+
+Legend: TESTED = run against a local copy of the backend with a real run of the Kaggle bootstrap
+(sqlite stands in for D1; Kaggle and Hugging Face calls were simulated). LIVE = needs your accounts.
+
+1  Import a training.py                     LIVE  Notebook tab: paste or Import, star it
+2  Discover datasets                        TESTED (search, domains, browse); LIVE against Hugging Face
+3  Select datasets                          LIVE  Data tab
+4  Submit a run                             TESTED (backend); LIVE (Kaggle accepts the push)
+5  Kaggle receives the submission           LIVE  Runs tab shows queued, then running
+6  Kaggle acquires the datasets             TESTED (url type); LIVE (hf, kaggle types)
+7  Script executes unchanged                TESTED (sha256 checked, bytes identical)
+8  Kaggle sends telemetry                   TESTED (log, metric, checkpoint, output events)
+9  Backend stores telemetry                 TESTED (events read back from the database)
+10 App retrieves records                    LIVE  Runs tab > Sync now
+11 App stores in SQLite                     LIVE  turn on airplane mode: history stays
+12 App shows history                        LIVE
+13 Duplicates handled                       TESTED (repeated event key ignored)
+14 Failure handling                         TESTED (dataset, training, auth, backend kinds)
+15 Authorised remote commands               TESTED (agent scopes, approval, OAuth + PKCE, MCP)
+
+First thing to do after install: Setup > "Self-test all connections".
+Expect PASS for database, kaggle and huggingface (backup passes once configured).
+===== FILE: .github/workflows/build.yml =====
+name: Build ACE
+on:
+  push:
+    paths: ['ace.txt', '.github/workflows/build.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    env:
+      SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - name: Unpack ace.txt, create signing key once, commit
+        run: |
+          python3 - <<'PY'
+          import os, re
+          text = open('ace.txt', encoding='utf-8-sig').read().replace('\r\n', '\n')
+          parts = re.split(r'^===== FILE: (.+?) =====\n', text, flags=re.M)
+          for path, body in zip(parts[1::2], parts[2::2]):
+              if path.startswith('.github'): continue
+              os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+              open(path, 'w', encoding='utf-8').write(body)
+          PY
+          if [ ${#SIGNING_PASSWORD} -lt 16 ]; then
+            echo "::error::Add a SIGNING_PASSWORD secret of 16+ characters"; exit 1
+          fi
+          if [ ! -f release.keystore ]; then
+            keytool -genkeypair -keystore release.keystore -storetype PKCS12 -alias ace \
+              -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=ACE" \
+              -storepass:env SIGNING_PASSWORD -keypass:env SIGNING_PASSWORD
+          fi
+          git config user.name github-actions
+          git config user.email actions@github.com
+          git add -A
+          git commit -m "Unpack ace.txt" || true
+          git push
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - run: gradle assembleRelease
+      - run: cp app/build/outputs/apk/release/app-release.apk ace.apk
+      - run: gh release create "v${{ github.run_number }}" ace.apk --title "ACE ${{ github.run_number }}" --latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+===== FILE: settings.gradle =====
+pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+rootProject.name = 'Ace'
+include ':app'
+===== FILE: build.gradle =====
+plugins { id 'com.android.application' version '8.7.3' apply false }
+===== FILE: app/build.gradle =====
+plugins { id 'com.android.application' }
+android {
+    namespace 'com.aegis.ace'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'com.aegis.ace'
+        minSdk 23
+        targetSdk 35
+        versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1') as int)
+        versionName "1.0.${System.getenv('GITHUB_RUN_NUMBER') ?: '0'}"
+    }
+    signingConfigs {
+        release {
+            storeFile rootProject.file('release.keystore')
+            storePassword System.getenv('SIGNING_PASSWORD')
+            keyAlias 'ace'
+            keyPassword System.getenv('SIGNING_PASSWORD')
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.release
+        }
+    }
+    lint { checkReleaseBuilds false }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+===== FILE: app/src/main/AndroidManifest.xml =====
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <application android:label="ACE" android:icon="@drawable/icon" android:allowBackup="false"
+        android:theme="@style/Ace">
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        <service android:name=".SyncJob" android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE"/>
+    </application>
+</manifest>
+===== FILE: app/src/main/assets/backup.sql =====
+create table if not exists scripts (id uuid primary key, name text, content text, sha256 text, author text, created_at timestamptz);
+create table if not exists runs (id uuid primary key, script_id uuid, status text, datasets jsonb, config jsonb, kernel text, requested_by text, created_at timestamptz, updated_at timestamptz);
+create table if not exists events (id bigint primary key, run_id uuid, event_key text unique, type text, payload jsonb, source text, created_at timestamptz);
+alter table scripts enable row level security;
+alter table runs enable row level security;
+alter table events enable row level security;
+===== FILE: app/src/main/assets/d1.sql =====
+CREATE TABLE IF NOT EXISTS agents (id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT UNIQUE NOT NULL, refresh_hash TEXT, scopes TEXT NOT NULL, expires_at TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS scripts (id TEXT PRIMARY KEY, name TEXT NOT NULL, content TEXT NOT NULL, sha256 TEXT NOT NULL, author TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, script_id TEXT, status TEXT NOT NULL, datasets TEXT NOT NULL, config TEXT NOT NULL, kernel TEXT, requested_by TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT, event_key TEXT UNIQUE NOT NULL, type TEXT NOT NULL, payload TEXT, source TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS events_run ON events (run_id, id);
+CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT, op TEXT, ok INTEGER, created_at TEXT);
+CREATE TABLE IF NOT EXISTS clients (id TEXT PRIMARY KEY, name TEXT, redirects TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS pairs (code_hash TEXT PRIMARY KEY, expires_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS oauth_codes (code_hash TEXT PRIMARY KEY, client_id TEXT, redirect TEXT, challenge TEXT, expires_at TEXT NOT NULL);
+===== FILE: app/src/main/assets/worker.js =====
+const BOOT = String.raw`
+import base64, json, os, re, subprocess, sys, time, uuid, hashlib, urllib.request
+C = json.loads(base64.b64decode("__CONFIG__"))
+ROOT, queue = "/tmp/ace_data", []
+if C["hf_token"]: os.environ["HF_TOKEN"] = C["hf_token"]
+
+def send(kind=None, payload=None):
+    if kind: queue.append({"key": str(uuid.uuid4()), "type": kind, "payload": payload})
+    while queue:
+        body = json.dumps({"run_id": C["run_id"], "events": queue[:50]}).encode()
+        req = urllib.request.Request(C["ingest_url"], body, {
+            "authorization": "Bearer " + C["ingest_token"],
+            "content-type": "application/json", "user-agent": "ace-kaggle"})
+        try:
+            urllib.request.urlopen(req, timeout=20).close()
+            del queue[:50]
+        except Exception as e:
+            print("telemetry pending:", e, flush=True); return
+
+def acquire(d):
+    name = d["id"].rstrip("/").split("/")[-1].split("?")[0] or "file"
+    if d["type"] == "kaggle":
+        path = "/kaggle/input/" + name
+        if not os.path.isdir(path): raise RuntimeError("not attached: " + d["id"])
+        return path
+    dest = os.path.join(ROOT, hashlib.sha1(d["id"].encode()).hexdigest()[:8] + "-" + name)
+    if d["type"] == "hf":
+        from huggingface_hub import HfApi, snapshot_download
+        info = HfApi().dataset_info(d["id"], files_metadata=True)
+        lic = next((t[8:] for t in (info.tags or []) if t.startswith("license:")), "unknown")
+        send("dataset_info", {"id": d["id"], "license": lic, "gated": bool(info.gated)})
+        if info.gated and not C["hf_token"]:
+            raise RuntimeError("%s is gated: accept its terms on Hugging Face and add a token" % d["id"])
+        gb = sum(f.size or 0 for f in info.siblings) / 1e9
+        if gb > C["max_gb"]: raise RuntimeError("%s is %.1f GB, over limit" % (d["id"], gb))
+        snapshot_download(d["id"], repo_type="dataset", revision=info.sha, local_dir=dest)
+        return dest
+    size = 0
+    with urllib.request.urlopen(d["id"], timeout=60) as r, open(dest, "wb") as f:
+        while True:
+            b = r.read(1 << 20)
+            if not b: return dest
+            size += len(b)
+            if size > C["max_gb"] * 1e9: raise RuntimeError("download over size limit")
+            f.write(b)
+
+os.makedirs(ROOT, exist_ok=True)
+manifest = []
+try:
+    for d in C["datasets"]:
+        send("progress", {"acquiring": d["id"]})
+        manifest.append(dict(d, path=acquire(d)))
+except Exception as e:
+    send("dataset_failed", {"error": str(e)[:1000], "kind": "dataset"}); sys.exit(1)
+mpath = ROOT + "/manifest.json"
+json.dump(manifest, open(mpath, "w"))
+for n, t in json.loads(base64.b64decode(C["files_b64"])).items():
+    open("/kaggle/working/" + os.path.basename(n), "w", encoding="utf-8").write(t)
+script = base64.b64decode(C["script_b64"])
+assert hashlib.sha256(script).hexdigest() == C["sha256"], "script changed"
+entry = "/kaggle/working/" + os.path.basename(C["entry"])
+open(entry, "wb").write(script)
+env = dict(os.environ, ACE_RUN_ID=C["run_id"], ACE_DATA_DIR=ROOT, ACE_MANIFEST=mpath,
+           ACE_OUTPUT_DIR="/kaggle/working", ACE_HARDWARE=C["hardware"], PYTHONUNBUFFERED="1")
+send("training_started", {"sha256": C["sha256"], "hardware": C["hardware"]})
+p = subprocess.Popen([sys.executable, entry], env=env, cwd="/kaggle/working",
+    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+lines, last, tail, lastck = [], time.time(), [], 0
+METRIC = re.compile(r"step\s+(\d+)\s*/\s*(\d+).*?loss\s*[:=]?\s*([0-9.]+)", re.I)
+for line in p.stdout:
+    print(line, end="", flush=True)
+    line = line.rstrip()[:2000]
+    tail = (tail + [line])[-30:]
+    lines.append(line)
+    m = METRIC.search(line)
+    if m: send("metric", {"step": int(m.group(1)), "total": int(m.group(2)), "loss": float(m.group(3))})
+    elif line.startswith("ACE_METRIC "):
+        try: send("metric", json.loads(line[11:]))
+        except ValueError: pass
+    if re.search(r"saved|checkpoint", line, re.I) and time.time() - lastck > 30:
+        send("checkpoint", {"line": line[:300]}); lastck = time.time()
+    if len(lines) >= 20 or time.time() - last > 15 or "PAUSED" in line:
+        send("log", {"lines": lines}); lines, last = [], time.time()
+if lines: send("log", {"lines": lines})
+code = p.wait()
+files = [{"file": os.path.relpath(os.path.join(a, f), "/kaggle/working"),
+          "bytes": os.path.getsize(os.path.join(a, f))}
+         for a, _, fs in os.walk("/kaggle/working") for f in fs]
+send("output", {"files": files[:200]})
+if code: send("failed", {"exit": code, "tail": tail, "kind": "training"})
+else: send("completed", {})
+for _ in range(5):
+    if not queue: break
+    time.sleep(15); send()
+sys.exit(code)
+`;
+
+const CORS = { "access-control-allow-origin": "*", "access-control-allow-headers":
+  "authorization,content-type,mcp-protocol-version,mcp-session-id",
+  "access-control-allow-methods": "GET,POST,OPTIONS" };
+const J = (d, status = 200, h = {}) => new Response(JSON.stringify(d),
+  { status, headers: { "content-type": "application/json", ...CORS, ...h } });
+class Fail extends Error { constructor(m, s = 400) { super(m); this.status = s; } }
+const hex = b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, "0")).join("");
+const bytes = s => new TextEncoder().encode(s);
+const sha = async s => hex(await crypto.subtle.digest("SHA-256", bytes(s)));
+const sign = async (env, m) => hex(await crypto.subtle.sign("HMAC",
+  await crypto.subtle.importKey("raw", bytes(env.ACE_KEY), { name: "HMAC", hash: "SHA-256" },
+    false, ["sign"]), bytes(m)));
+const b64 = s => { const b = bytes(s); let o = "";
+  for (let i = 0; i < b.length; i += 32768) o += String.fromCharCode(...b.subarray(i, i + 32768));
+  return btoa(o); };
+const b64url = buf => btoa(String.fromCharCode(...new Uint8Array(buf)))
+  .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const rnd = n => hex(crypto.getRandomValues(new Uint8Array(n)));
+const now = () => new Date().toISOString();
+const later = ms => new Date(Date.now() + ms).toISOString();
+const esc = s => String(s).replace(/[&<>"']/g, c => "&#" + c.charCodeAt(0) + ";");
+const pj = s => { try { return JSON.parse(s); } catch { return s; } };
+const enc = encodeURIComponent;
+const FINAL = ["completed", "failed", "dataset_failed", "rejected", "submit_failed", "interrupted"];
+const HW = { t4: "NvidiaTeslaT4", p100: "NvidiaTeslaP100" };
+
+const all = async (env, sql, ...b) => (await env.DB.prepare(sql).bind(...b).all()).results;
+const exec = (env, sql, ...b) => env.DB.prepare(sql).bind(...b).run();
+const fixRun = r => r && { ...r, datasets: pj(r.datasets), config: pj(r.config) };
+const getRun = async (env, id) => {
+  const [r] = await all(env, "SELECT * FROM runs WHERE id=?", id);
+  if (!r) throw new Fail("not found", 404);
+  return fixRun(r);
+};
+
+let mirrorError = "";
+async function sb(env, path, method = "GET", body, prefer) {
+  const r = await fetch(`${env.SB_URL}/rest/v1/${path}`, { method, signal: AbortSignal.timeout(8000),
+    body: body && JSON.stringify(body), headers: { apikey: env.SB_KEY,
+      authorization: "Bearer " + env.SB_KEY, "content-type": "application/json",
+      ...(prefer && { prefer }) } });
+  if (!r.ok) throw new Error(`${r.status} ${(await r.text()).slice(0, 200)}`);
+  return method === "GET" ? r.json() : null;
+}
+async function mirror(env, table, rows) {
+  if (!env.SB_URL || !env.SB_KEY || !rows.length) return;
+  try {
+    await sb(env, `${table}?on_conflict=${table === "events" ? "id" : "id"}`, "POST",
+      rows, "resolution=merge-duplicates,return=minimal");
+    mirrorError = "";
+  } catch (e) { mirrorError = e.message; }
+}
+const mirrorRun = async (env, id) => {
+  const r = await getRun(env, id);
+  await mirror(env, "runs", [r]);
+};
+async function addEvent(env, run_id, type, payload, source = "backend") {
+  const key = crypto.randomUUID();
+  await exec(env, "INSERT INTO events (run_id,event_key,type,payload,source,created_at) VALUES (?,?,?,?,?,?)",
+    run_id, key, type, JSON.stringify(payload), source, now());
+  const [e] = await all(env, "SELECT * FROM events WHERE event_key=?", key);
+  await mirror(env, "events", [{ ...e, payload: pj(e.payload) }]);
+}
+async function setStatus(env, id, status, extra = {}, only) {
+  const kernel = extra.kernel;
+  const res = await exec(env, `UPDATE runs SET status=?, kernel=COALESCE(?,kernel), updated_at=? WHERE id=?${only ? " AND status=?" : ""}`,
+    ...[status, kernel ?? null, now(), id, ...(only ? [only] : [])]);
+  if (only && !res.meta.changes) return null;
+  await mirrorRun(env, id);
+  return getRun(env, id);
+}
+
+async function kaggle(env, path, body) {
+  const r = await fetch("https://www.kaggle.com/api/v1/" + path, {
+    method: body ? "POST" : "GET", body: body && JSON.stringify(body),
+    headers: { authorization: `Bearer ${env.KAGGLE_TOKEN}`, "content-type": "application/json" } });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok || d.error) throw new Fail("kaggle: " + (d.error || d.message || r.status), 502);
+  return d;
+}
+
+async function push(env, run, origin) {
+  try {
+    const [s] = await all(env, "SELECT * FROM scripts WHERE id=?", run.script_id);
+    const hw = run.config.hardware;
+    const cfg = { run_id: run.id, ingest_url: origin + "/ingest", ingest_token: await sign(env, run.id),
+      script_b64: b64(s.content), entry: s.name, sha256: s.sha256, datasets: run.datasets,
+      files_b64: b64(JSON.stringify(run.config.files || {})), hardware: hw,
+      max_gb: run.config.max_gb, hf_token: env.HF_TOKEN || "" };
+    const name = "ace-" + run.id.slice(0, 13);
+    await kaggle(env, "kernels/push", { slug: `${env.KAGGLE_USER}/${name}`, newTitle: name,
+      text: BOOT.replace("__CONFIG__", b64(JSON.stringify(cfg))), language: "python",
+      kernelType: "script", isPrivate: true, enableInternet: true, enableGpu: hw !== "cpu",
+      ...(HW[hw] && { machineShape: HW[hw] }),
+      datasetDataSources: run.datasets.filter(d => d.type === "kaggle").map(d => d.id) });
+    await setStatus(env, run.id, "queued", { kernel: name }, "submitting");
+    return { run_id: run.id, status: "queued" };
+  } catch (e) {
+    await setStatus(env, run.id, "submit_failed");
+    const kind = /401|403|unauthor|forbidden|permission/i.test(e.message) ? "authentication" : "backend";
+    await addEvent(env, run.id, "failed", { error: e.message, kind });
+    throw e;
+  }
+}
+
+const str = { type: "string" }, num = { type: "number" }, list = { type: "array" };
+const op = (scope, args, run) => ({ scope, args, run });
+const OPS = {
+  runs: op("history:read", {}, async env => (await all(env,
+    "SELECT * FROM runs ORDER BY created_at DESC LIMIT 50")).map(fixRun)),
+  status: op("status:read", { run_id: str }, async (env, a) => {
+    const run = await getRun(env, a.run_id);
+    if (run.kernel && ["queued", "running"].includes(run.status)) {
+      const k = await kaggle(env, `kernels/status?userName=${env.KAGGLE_USER}&kernelSlug=${run.kernel}`);
+      run.kaggle = k.status;
+      if (/error|cancel/i.test(k.status)) {
+        run.status = "interrupted";
+        await setStatus(env, run.id, "interrupted");
+      }
+    }
+    return run; }),
+  events: op("logs:read", { run_id: str, after: num }, async (env, a) =>
+    (await all(env, `SELECT * FROM events WHERE id>? ${a.run_id ? "AND run_id=?" : ""} ORDER BY id LIMIT 200`,
+      ...[Number(a.after) || 0, ...(a.run_id ? [a.run_id] : [])]))
+      .map(e => ({ ...e, payload: pj(e.payload) }))),
+  scripts: op("scripts:read", {}, env => all(env,
+    "SELECT id,name,sha256,author,created_at FROM scripts ORDER BY created_at DESC LIMIT 100")),
+  script: op("scripts:read", { id: str }, async (env, a) => {
+    const [s] = await all(env, "SELECT * FROM scripts WHERE id=?", a.id);
+    if (!s) throw new Fail("not found", 404);
+    return s; }),
+  save_script: op("scripts:write", { name: str, content: str }, async (env, a, who) => {
+    if (!/^[\w.-]{1,64}$/.test(a.name || "") || !a.content || a.content.length > 500000)
+      throw new Fail("bad script");
+    const row = { id: crypto.randomUUID(), name: a.name, content: a.content,
+      sha256: await sha(a.content), author: who.name, created_at: now() };
+    await exec(env, "INSERT INTO scripts VALUES (?,?,?,?,?,?)", row.id, row.name, row.content,
+      row.sha256, row.author, row.created_at);
+    await mirror(env, "scripts", [row]);
+    return { id: row.id, sha256: row.sha256 }; }),
+  submit: op("train:submit", { script_id: str, datasets: list, hardware: str, files: { type: "object" },
+      max_gb: num, run_id: str }, async (env, a, who, origin) => {
+    const id = a.run_id || crypto.randomUUID();
+    const [old] = await all(env, "SELECT status FROM runs WHERE id=?", id);
+    if (old) return { run_id: id, status: old.status };
+    const datasets = a.datasets || [];
+    for (const d of datasets) {
+      const ok = d.type === "url" ? /^https:\/\//.test(d.id)
+        : ["hf", "kaggle"].includes(d.type) && /^[\w.-]+(\/[\w.-]+)?$/.test(d.id);
+      if (!ok) throw new Fail("bad dataset: " + d.id);
+    }
+    const hardware = ["cpu", "t4", "p100"].includes(a.hardware) ? a.hardware : "cpu";
+    const files = a.files || {};
+    let total = 0;
+    for (const [n, t] of Object.entries(files)) {
+      total += String(t).length;
+      if (!/^[\w.-]{1,64}$/.test(n) || total > 400000) throw new Fail("bad files");
+    }
+    const [s] = await all(env, "SELECT id FROM scripts WHERE id=?", a.script_id);
+    if (!s) throw new Fail("script not found", 404);
+    const auto = who.owner || who.scopes.includes("train:auto");
+    const t = now();
+    await exec(env, "INSERT INTO runs VALUES (?,?,?,?,?,?,?,?,?)", id, a.script_id,
+      auto ? "submitting" : "pending_approval", JSON.stringify(datasets),
+      JSON.stringify({ hardware, files, max_gb: Number(a.max_gb) || 10 }), null, who.name, t, t);
+    await mirrorRun(env, id);
+    await addEvent(env, id, "job_submitted", { by: who.name, hardware });
+    return auto ? push(env, await getRun(env, id), origin)
+      : { run_id: id, status: "pending_approval" }; }),
+  approve: op("owner", { run_id: str }, async (env, a, who, origin) => {
+    const run = await setStatus(env, a.run_id, "submitting", {}, "pending_approval");
+    if (!run) throw new Fail("not waiting for approval");
+    return push(env, run, origin); }),
+  reject: op("owner", { run_id: str }, async (env, a) =>
+    !!(await setStatus(env, a.run_id, "rejected", {}, "pending_approval"))),
+  search_datasets: op("datasets:read", { q: str }, (env, a) => hfSearch(a.q)),
+  domains: op("datasets:read", {}, () => Object.keys(DOMAINS)),
+  browse: op("datasets:read", { domain: str }, async (env, a) => {
+    const terms = DOMAINS[a.domain];
+    if (!terms) throw new Fail("unknown domain");
+    const seen = new Map();
+    for (const t of terms.slice(0, 3)) for (const d of await hfSearch(t, 20)) seen.set(d.id, d);
+    return [...seen.values()].slice(0, 50); }),
+  datasets_from_models: op("datasets:read", { q: str }, async (env, a) => {
+    const r = await fetch(`https://huggingface.co/api/models?limit=50&full=true&search=${enc(a.q || "")}`);
+    return [...new Set((await r.json()).flatMap(m => (m.tags || [])
+      .filter(t => t.startsWith("dataset:")).map(t => t.slice(8))))].map(id => ({ id })); }),
+  sync: op("logs:read", { after: num }, async (env, a) => ({
+    runs: (await all(env, "SELECT * FROM runs ORDER BY created_at DESC LIMIT 50")).map(fixRun),
+    events: (await all(env, "SELECT * FROM events WHERE id>? ORDER BY id LIMIT 200", Number(a.after) || 0))
+      .map(e => ({ ...e, payload: pj(e.payload) })) })),
+  selftest: op("owner", {}, async env => {
+    const out = {};
+    const t = async (name, f) => {
+      try { out[name] = { ok: true, detail: String(await f()).slice(0, 120) }; }
+      catch (e) { out[name] = { ok: false, detail: e.message.slice(0, 200) }; } };
+    await t("database", async () => (await all(env, "SELECT count(*) AS n FROM runs"))[0].n + " runs");
+    await t("kaggle", async () => { await kaggle(env, `kernels/list?user=${env.KAGGLE_USER}&pageSize=1`);
+      return "token accepted"; });
+    await t("huggingface", async () => {
+      const r = await fetch("https://huggingface.co/api/whoami-v2", { headers: { authorization: "Bearer " + env.HF_TOKEN } });
+      if (!r.ok) throw new Error("authentication failed: HTTP " + r.status);
+      return "signed in as " + (await r.json()).name; });
+    await t("backup", async () => env.SB_URL ? (await sb(env, "runs?select=id&limit=1"), "reachable") : "not configured");
+    return out; }),
+  upload_start: op("owner", { name: str, size: num }, (env, a) => kaggle(env, "blobs/upload",
+    { type: "dataset", name: a.name, contentLength: a.size,
+      lastModifiedEpochSeconds: Math.floor(Date.now() / 1000) })),
+  upload_finish: op("owner", { name: str, token: str }, async (env, a) => {
+    const slug = ("d-" + a.name.toLowerCase().replace(/[^a-z0-9]+/g, "-") + "xxxx").slice(0, 46);
+    const files = [{ token: a.token }];
+    try {
+      await kaggle(env, "datasets/create/new", { ownerSlug: env.KAGGLE_USER, slug, title: slug,
+        licenseName: "unknown", isPrivate: true, files });
+    } catch (_) {
+      await kaggle(env, `datasets/create/version/${env.KAGGLE_USER}/${slug}`,
+        { versionNotes: "update", files });
+    }
+    return { id: `${env.KAGGLE_USER}/${slug}` }; }),
+  create_agent: op("owner", { name: str, days: num }, async (env, a) => {
+    const token = "ace_agt_" + rnd(32);
+    await exec(env, "INSERT INTO agents (id,name,token_hash,scopes,expires_at) VALUES (?,?,?,?,?)",
+      crypto.randomUUID(), a.name, await sha(token), JSON.stringify(SCOPES),
+      later((a.days || 30) * 864e5));
+    return { token }; }),
+  pair: op("owner", {}, async env => {
+    const raw = rnd(6).toUpperCase();
+    await exec(env, "DELETE FROM pairs WHERE expires_at<?", now());
+    await exec(env, "INSERT INTO pairs VALUES (?,?)", await sha(raw.toLowerCase()), later(600000));
+    return { code: raw.match(/.{4}/g).join("-"), expires_minutes: 10 }; }),
+  agents: op("owner", {}, env => all(env,
+    "SELECT id,name,expires_at FROM agents WHERE revoked=0 ORDER BY name")),
+  revoke_agent: op("owner", { id: str }, async (env, a) => {
+    await exec(env, "UPDATE agents SET revoked=1 WHERE id=?", a.id); return true; }),
+  backup_status: op("owner", {}, async env => {
+    if (!env.SB_URL) return { configured: false };
+    try { await sb(env, "runs?select=id&limit=1"); return { configured: true, ok: true, lastError: mirrorError }; }
+    catch (e) { return { configured: true, ok: false, error: e.message }; } }),
+  backup_now: op("owner", {}, async env => {
+    if (!env.SB_URL) throw new Fail("backup not configured");
+    const n = {};
+    for (const t of ["scripts", "runs", "events"]) {
+      const rows = (await all(env, `SELECT * FROM ${t}`)).map(r => t === "scripts" ? r
+        : t === "runs" ? fixRun(r) : { ...r, payload: pj(r.payload) });
+      for (let i = 0; i < rows.length; i += 200) await sb(env, `${t}?on_conflict=id`, "POST",
+        rows.slice(i, i + 200), "resolution=merge-duplicates,return=minimal");
+      n[t] = rows.length;
+    }
+    return n; }),
+  restore: op("owner", {}, async env => {
+    if (!env.SB_URL) throw new Fail("backup not configured");
+    const n = {};
+    for (const t of ["scripts", "runs", "events"]) {
+      let off = 0, count = 0;
+      for (;;) {
+        const rows = await sb(env, `${t}?order=${t === "events" ? "id" : "created_at"}.asc&limit=500&offset=${off}`);
+        for (const r of rows) {
+          const j = v => typeof v === "string" ? v : JSON.stringify(v);
+          if (t === "scripts") await exec(env, "INSERT OR REPLACE INTO scripts VALUES (?,?,?,?,?,?)",
+            r.id, r.name, r.content, r.sha256, r.author, r.created_at);
+          else if (t === "runs") await exec(env, "INSERT OR REPLACE INTO runs VALUES (?,?,?,?,?,?,?,?,?)",
+            r.id, r.script_id, r.status, j(r.datasets), j(r.config), r.kernel, r.requested_by, r.created_at, r.updated_at);
+          else await exec(env, "INSERT OR REPLACE INTO events VALUES (?,?,?,?,?,?,?)",
+            r.id, r.run_id, r.event_key, r.type, j(r.payload), r.source, r.created_at);
+        }
+        count += rows.length;
+        if (rows.length < 500) break;
+        off += 500;
+      }
+      n[t] = count;
+    }
+    return n; })
+};
+const DOMAINS = {
+  "English and languages": ["english text corpus", "multilingual text", "translation"],
+  "Mathematics": ["mathematics", "math word problems", "theorem proving"],
+  "Physics": ["physics", "physics questions"], "Chemistry": ["chemistry", "molecules"],
+  "Biology": ["biology", "genomics"], "Medicine": ["medical", "clinical notes", "medical questions"],
+  "Computer science": ["computer science", "algorithms"], "Programming": ["code", "programming instructions"],
+  "Software engineering": ["software engineering", "commits", "code review"],
+  "Artificial intelligence": ["machine learning", "instruction tuning"],
+  "History": ["history"], "Geography": ["geography"], "Economics": ["economics", "finance"],
+  "Law": ["legal", "law cases"], "Psychology": ["psychology"], "Sociology": ["sociology"],
+  "Philosophy": ["philosophy"], "Engineering": ["engineering"], "General knowledge": ["general knowledge", "trivia questions"],
+  "Science": ["science", "science questions"], "Arts and culture": ["art", "culture"],
+  "Music": ["music"], "Audio and speech": ["speech", "audio"], "Images": ["image captions", "images"],
+  "Video": ["video"],
+  "Stories: Fiction": ["fiction stories", "short fiction"], "Stories: Folklore": ["folklore", "folk tales"],
+  "Stories: Myths": ["myths"], "Stories: Legends": ["legends"], "Stories: Novels": ["novels", "books fiction"],
+  "Stories: Short stories": ["short stories"], "Stories: Children's": ["children's stories", "bedtime stories"],
+  "Stories: Poetry": ["poetry", "poems"], "Stories: Drama": ["drama plays", "screenplays"],
+  "Stories: Biographies": ["biographies"], "Stories: Historical narratives": ["historical narratives"],
+  "Stories: Religious and cultural": ["religious texts", "cultural stories"],
+  "Stories: Traditional narratives": ["traditional narratives", "oral tradition"]
+};
+async function hfSearch(q, limit = 30) {
+  const r = await fetch(`https://huggingface.co/api/datasets?limit=${limit}&sort=downloads&search=${enc(q || "")}`);
+  if (!r.ok) throw new Fail("huggingface: HTTP " + r.status, 502);
+  return (await r.json()).map(d => ({ id: d.id, downloads: d.downloads || 0, gated: !!d.gated,
+    license: ((d.tags || []).find(t => t.startsWith("license:")) || "license:unknown").slice(8) }));
+}
+const SCOPES = ["status:read", "logs:read", "history:read", "scripts:read", "scripts:write",
+  "datasets:read", "train:submit"];
+
+async function auth(req, env) {
+  const token = (req.headers.get("authorization") || "").replace(/^Bearer /, "");
+  if (!token || !env.ACE_KEY) throw new Fail("unauthorised", 401);
+  const h = await sha(token);
+  if (h === await sha(env.ACE_KEY)) return { name: "owner", owner: true, scopes: [] };
+  const [a] = await all(env, "SELECT * FROM agents WHERE token_hash=? AND revoked=0", h);
+  if (!a || new Date(a.expires_at) < new Date()) throw new Fail("unauthorised", 401);
+  return { name: "agent:" + a.name, owner: false, scopes: pj(a.scopes) };
+}
+const allowed = (who, o) => who.owner || who.scopes.includes(o.scope);
+
+async function call(env, who, name, args, origin) {
+  const o = Object.hasOwn(OPS, name) ? OPS[name] : null;
+  const ok = !!o && allowed(who, o);
+  await exec(env, "INSERT INTO audit (actor,op,ok,created_at) VALUES (?,?,?,?)",
+    who.name, String(name), ok ? 1 : 0, now());
+  if (!ok) throw new Fail("not permitted", 403);
+  return o.run(env, args || {}, who, origin);
+}
+
+async function ingest(req, env) {
+  const { run_id, events } = await req.json();
+  if (req.headers.get("authorization") !== "Bearer " + await sign(env, String(run_id)))
+    throw new Fail("unauthorised", 401);
+  for (const e of events) await exec(env,
+    "INSERT OR IGNORE INTO events (run_id,event_key,type,payload,source,created_at) VALUES (?,?,?,?,?,?)",
+    run_id, e.key, e.type, JSON.stringify(e.payload), "kaggle", now());
+  const rows = await all(env, `SELECT * FROM events WHERE event_key IN (${events.map(() => "?").join(",")})`,
+    ...events.map(e => e.key));
+  await mirror(env, "events", rows.map(e => ({ ...e, payload: pj(e.payload) })));
+  const map = { training_started: "running", completed: "completed",
+    failed: "failed", dataset_failed: "dataset_failed" };
+  for (const e of events) if (map[e.type]) await setStatus(env, run_id, map[e.type]);
+  return J({ ok: true });
+}
+
+async function mcp(req, env, who, origin) {
+  const { id, method, params = {} } = await req.json();
+  if (id === undefined) return new Response(null, { status: 202, headers: CORS });
+  const reply = result => J({ jsonrpc: "2.0", id, result });
+  if (method === "initialize") return reply({ protocolVersion: params.protocolVersion || "2025-06-18",
+    capabilities: { tools: {} }, serverInfo: { name: "ace", version: "1.0" } });
+  if (method === "ping") return reply({});
+  if (method === "tools/list") return reply({ tools: Object.entries(OPS)
+    .filter(([, o]) => allowed(who, o)).map(([name, o]) => ({ name,
+      description: "ACE: " + name.replaceAll("_", " "),
+      inputSchema: { type: "object", properties: o.args } })) });
+  if (method === "tools/call") {
+    try {
+      const out = await call(env, who, params.name, params.arguments, origin);
+      return reply({ content: [{ type: "text", text: JSON.stringify(out) }] });
+    } catch (e) {
+      return reply({ isError: true, content: [{ type: "text", text: e.message }] });
+    }
+  }
+  return J({ jsonrpc: "2.0", id, error: { code: -32601, message: "unknown method" } });
+}
+
+// ---- OAuth 2.1 (lets Claude / ChatGPT connect; approval needs a pairing code from the app) ----
+const html = body => new Response('<!doctype html><meta name=viewport content="width=device-width,initial-scale=1">' +
+  '<body style="font-family:sans-serif;background:#0A1638;color:#fff;padding:24px;max-width:480px;margin:auto">' + body,
+  { headers: { "content-type": "text/html; charset=utf-8" } });
+const fields = p => ["client_id", "redirect_uri", "state", "code_challenge"]
+  .map(k => `<input type=hidden name=${k} value="${esc(p.get(k) || "")}">`).join("");
+
+async function authorize(req, env, origin) {
+  const url = new URL(req.url);
+  const p = req.method === "POST" ? new URLSearchParams(await req.text()) : url.searchParams;
+  const [c] = await all(env, "SELECT * FROM clients WHERE id=?", p.get("client_id") || "");
+  const ru = p.get("redirect_uri") || "";
+  if (!c || !pj(c.redirects).includes(ru)) return html("<h3>Unknown app or redirect.</h3>");
+  if (!p.get("code_challenge") || (p.get("code_challenge_method") || "S256") !== "S256")
+    return html("<h3>PKCE (S256) is required.</h3>");
+  const form = (msg = "") => html(`<h2>Connect to ACE</h2><p><b>${esc(c.name || "An app")}</b> wants to use your ACE workspace: status, logs, scripts, datasets and training requests. Training requests still wait for your approval in the app.</p>` +
+    `<p>${esc(new URL(ru).host)}</p><form method=post>${fields(p)}<input name=code placeholder="Pairing code from the ACE app" ` +
+    `style="width:100%;padding:12px;font-size:18px"><br><br><button style="padding:12px 24px;font-size:18px">Allow</button></form><p style="color:#ff8a8a">${esc(msg)}</p>`);
+  if (req.method !== "POST") return form();
+  const hash = await sha((p.get("code") || "").toLowerCase().replace(/[^0-9a-f]/g, ""));
+  const [pair] = await all(env, "SELECT * FROM pairs WHERE code_hash=? AND expires_at>?", hash, now());
+  if (!pair) return form("Wrong or expired code.");
+  await exec(env, "DELETE FROM pairs WHERE code_hash=?", hash);
+  const code = rnd(24);
+  await exec(env, "INSERT INTO oauth_codes VALUES (?,?,?,?,?)", await sha(code), c.id, ru,
+    p.get("code_challenge"), later(300000));
+  const to = new URL(ru);
+  to.searchParams.set("code", code);
+  if (p.get("state")) to.searchParams.set("state", p.get("state"));
+  return Response.redirect(to.toString(), 302);
+}
+
+async function issue(env, name, existing) {
+  const access = "ace_at_" + rnd(32), refresh = "ace_rt_" + rnd(32);
+  if (existing) await exec(env, "UPDATE agents SET token_hash=?, refresh_hash=?, expires_at=? WHERE id=?",
+    await sha(access), await sha(refresh), later(3600000), existing);
+  else await exec(env, "INSERT INTO agents (id,name,token_hash,refresh_hash,scopes,expires_at) VALUES (?,?,?,?,?,?)",
+    crypto.randomUUID(), name, await sha(access), await sha(refresh), JSON.stringify(SCOPES), later(3600000));
+  return J({ access_token: access, token_type: "Bearer", expires_in: 3600, refresh_token: refresh },
+    200, { "cache-control": "no-store" });
+}
+
+async function token(req, env) {
+  const ct = req.headers.get("content-type") || "";
+  const p = ct.includes("json") ? new Map(Object.entries(await req.json()))
+    : new URLSearchParams(await req.text());
+  const bad = m => J({ error: "invalid_grant", error_description: m }, 400);
+  if (p.get("grant_type") === "refresh_token") {
+    const [a] = await all(env, "SELECT * FROM agents WHERE refresh_hash=? AND revoked=0",
+      await sha(p.get("refresh_token") || ""));
+    return a ? issue(env, a.name, a.id) : bad("bad refresh token");
+  }
+  if (p.get("grant_type") !== "authorization_code") return J({ error: "unsupported_grant_type" }, 400);
+  const h = await sha(p.get("code") || "");
+  const [c] = await all(env, "SELECT * FROM oauth_codes WHERE code_hash=?", h);
+  await exec(env, "DELETE FROM oauth_codes WHERE code_hash=?", h);
+  if (!c || c.expires_at < now() || c.client_id !== p.get("client_id") ||
+      c.redirect !== p.get("redirect_uri")) return bad("bad code");
+  const verifier = bytes(p.get("code_verifier") || "");
+  if (b64url(await crypto.subtle.digest("SHA-256", verifier)) !== c.challenge) return bad("PKCE failed");
+  const [cl] = await all(env, "SELECT name FROM clients WHERE id=?", c.client_id);
+  return issue(env, "oauth:" + (cl && cl.name || "app"));
+}
+
+async function register(req, env) {
+  const b = await req.json();
+  const uris = (b.redirect_uris || []).filter(u => /^https:\/\//.test(u) || /^http:\/\/(localhost|127\.0\.0\.1)/.test(u));
+  if (!uris.length) return J({ error: "invalid_redirect_uri" }, 400);
+  const id = "ace_c_" + rnd(12);
+  await exec(env, "INSERT INTO clients VALUES (?,?,?)", id, String(b.client_name || "App").slice(0, 60), JSON.stringify(uris));
+  return J({ client_id: id, client_name: b.client_name, redirect_uris: uris,
+    token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"],
+    response_types: ["code"] }, 201);
+}
+
+export default {
+  async fetch(req, env) {
+    const u = new URL(req.url), path = u.pathname, origin = u.origin;
+    if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+    try {
+      if (path === "/health") return J({ ok: true });
+      if (path.startsWith("/.well-known/oauth-protected-resource")) return J({
+        resource: origin + "/mcp", authorization_servers: [origin],
+        bearer_methods_supported: ["header"], scopes_supported: SCOPES });
+      if (path.startsWith("/.well-known/oauth-authorization-server")) return J({
+        issuer: origin, authorization_endpoint: origin + "/authorize", token_endpoint: origin + "/token",
+        registration_endpoint: origin + "/register", response_types_supported: ["code"],
+        grant_types_supported: ["authorization_code", "refresh_token"],
+        code_challenge_methods_supported: ["S256"], token_endpoint_auth_methods_supported: ["none"] });
+      if (path === "/register" && req.method === "POST") return await register(req, env);
+      if (path === "/authorize") return await authorize(req, env, origin);
+      if (path === "/token" && req.method === "POST") return await token(req, env);
+      if (req.method !== "POST") return J({ error: "method not allowed" }, 405);
+      if (path === "/ingest") return await ingest(req, env);
+      let who;
+      try { who = await auth(req, env); }
+      catch (e) {
+        if (path === "/mcp" && e.status === 401) return J({ error: "unauthorised" }, 401,
+          { "www-authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"` });
+        throw e;
+      }
+      if (path === "/mcp") return await mcp(req, env, who, origin);
+      if (path === "/api") {
+        const { op: name, args } = await req.json();
+        return J({ result: await call(env, who, name, args, origin) });
+      }
+      return J({ error: "not found" }, 404);
+    } catch (e) {
+      return J({ error: e.message }, e.status || 500);
+    }
+  }
+};
+===== FILE: app/src/main/java/com/aegis/ace/Api.java =====
+package com.aegis.ace;
+
+import android.content.Context;
+import java.io.*;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import org.json.JSONObject;
+
+public class Api {
+    static void copy(InputStream in, OutputStream out) throws IOException {
+        try {
+            byte[] b = new byte[16384];
+            int n;
+            while ((n = in.read(b)) > 0) out.write(b, 0, n);
+        } finally {
+            in.close();
+            out.close();
+        }
+    }
+
+    static String text(InputStream in) throws IOException {
+        ByteArrayOutputStream o = new ByteArrayOutputStream();
+        copy(in, o);
+        return o.toString("UTF-8");
+    }
+
+    /** Runs one backend operation and returns its result (object or array). */
+    static Object call(Context c, String op, JSONObject args) throws Exception {
+        HttpURLConnection h = (HttpURLConnection) new URL(
+                Vault.get(c, "url") + "/api").openConnection();
+        h.setConnectTimeout(30000);
+        h.setReadTimeout(90000);
+        h.setDoOutput(true);
+        h.setRequestProperty("Authorization", "Bearer " + Vault.get(c, "key"));
+        h.setRequestProperty("Content-Type", "application/json");
+        JSONObject body = new JSONObject().put("op", op)
+                .put("args", args == null ? new JSONObject() : args);
+        OutputStream o = h.getOutputStream();
+        o.write(body.toString().getBytes("UTF-8"));
+        o.close();
+        int code = h.getResponseCode();
+        InputStream in = code < 400 ? h.getInputStream() : h.getErrorStream();
+        String res = in == null ? "" : text(in);
+        if (code >= 400) throw new IOException("HTTP " + code + " " + res);
+        return new JSONObject(res).get("result");
+    }
+
+    /** Plain-language failure type: network, authentication, backend or other. */
+    static String explain(Exception e) {
+        String m = String.valueOf(e.getMessage());
+        if (e instanceof java.net.UnknownHostException || e instanceof java.net.SocketTimeoutException
+                || e instanceof java.net.ConnectException)
+            return "Network failure: no connection to the backend (" + m + ")";
+        if (m.startsWith("HTTP 401") || m.startsWith("HTTP 403"))
+            return "Authentication failure: the backend rejected your key. " + m;
+        if (m.startsWith("HTTP 5") || m.contains("kaggle:") || m.contains("database:"))
+            return "Backend failure: " + m;
+        return m;
+    }
+
+    static boolean ping(Context c) {
+        try {
+            HttpURLConnection h = (HttpURLConnection)
+                    new URL(Vault.get(c, "url") + "/health").openConnection();
+            h.setConnectTimeout(8000);
+            h.setReadTimeout(8000);
+            boolean ok = h.getResponseCode() == 200;
+            h.disconnect();
+            return ok;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** Uploads a file as a private Kaggle dataset and returns its id. */
+    static String upload(Context c, File f) throws Exception {
+        JSONObject blob = (JSONObject) call(c, "upload_start",
+                new JSONObject().put("name", f.getName()).put("size", f.length()));
+        HttpURLConnection h = (HttpURLConnection)
+                new URL(blob.getString("createUrl")).openConnection();
+        h.setRequestMethod("PUT");
+        h.setDoOutput(true);
+        h.setFixedLengthStreamingMode(f.length());
+        copy(new FileInputStream(f), h.getOutputStream());
+        if (h.getResponseCode() >= 300) throw new IOException("Upload failed");
+        return ((JSONObject) call(c, "upload_finish", new JSONObject()
+                .put("name", f.getName()).put("token", blob.getString("token"))))
+                .getString("id");
+    }
+}
+===== FILE: app/src/main/java/com/aegis/ace/Db.java =====
+package com.aegis.ace;
+
+import android.content.ContentValues;
+import android.content.Context;
+import android.database.Cursor;
+import android.database.sqlite.SQLiteDatabase;
+import android.database.sqlite.SQLiteOpenHelper;
+import java.util.ArrayList;
+import java.util.List;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+public class Db extends SQLiteOpenHelper {
+    private static Db instance;
+
+    static synchronized Db get(Context c) {
+        if (instance == null) instance = new Db(c.getApplicationContext());
+        return instance;
+    }
+
+    private Db(Context c) {
+        super(c, "ace.db", null, 2);
+    }
+
+    @Override
+    public void onCreate(SQLiteDatabase d) {
+        d.execSQL("create table runs(id text primary key, status text, at text, json text)");
+        d.execSQL("create table events(id integer primary key, run_id text, type text, "
+                + "payload text, at text)");
+        catalog(d);
+    }
+
+    private void catalog(SQLiteDatabase d) {
+        d.execSQL("create table if not exists catalog(id text primary key, source text, "
+                + "license text, gated integer, domain text)");
+    }
+
+    @Override
+    public void onUpgrade(SQLiteDatabase d, int a, int b) {
+        catalog(d);
+    }
+
+    void saveCatalog(String id, String license, boolean gated, String domain) {
+        ContentValues v = new ContentValues();
+        v.put("id", id);
+        v.put("source", "huggingface");
+        v.put("license", license);
+        v.put("gated", gated ? 1 : 0);
+        v.put("domain", domain);
+        getWritableDatabase().insertWithOnConflict("catalog", null, v,
+                SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    List<JSONObject> catalog() throws Exception {
+        List<JSONObject> out = new ArrayList<JSONObject>();
+        Cursor c = getReadableDatabase().rawQuery(
+                "select id, license, gated, domain from catalog order by domain, id", null);
+        while (c.moveToNext()) out.add(new JSONObject().put("id", c.getString(0))
+                .put("license", c.getString(1)).put("gated", c.getInt(2) == 1)
+                .put("domain", c.getString(3)));
+        c.close();
+        return out;
+    }
+
+    private JSONObject last(String runId, String types) {
+        Cursor c = getReadableDatabase().rawQuery("select payload from events where run_id=? "
+                + "and type in (" + types + ") order by id desc limit 1", new String[]{runId});
+        try {
+            return c.moveToFirst() ? new JSONObject(c.getString(0)) : null;
+        } catch (Exception e) {
+            return null;
+        } finally {
+            c.close();
+        }
+    }
+
+    /** Percent complete from the latest metric, or -1 when unknown. */
+    int progress(String runId) {
+        JSONObject m = last(runId, "'metric'");
+        if (m == null || m.optDouble("total", 0) <= 0) return -1;
+        return (int) Math.min(100, 100 * m.optDouble("step", 0) / m.optDouble("total"));
+    }
+
+    /** training, dataset, backend or authentication; empty when the run did not fail. */
+    String failureKind(String runId) {
+        JSONObject f = last(runId, "'failed','dataset_failed'");
+        return f == null ? "" : f.optString("kind", "");
+    }
+
+    String summary(String runId) {
+        StringBuilder s = new StringBuilder();
+        JSONObject m = last(runId, "'metric'");
+        if (m != null) s.append("Latest metric: ").append(m).append('\n');
+        Cursor c = getReadableDatabase().rawQuery("select count(*) from events where run_id=? "
+                + "and type='checkpoint'", new String[]{runId});
+        if (c.moveToFirst() && c.getInt(0) > 0) {
+            s.append("Checkpoints: ").append(c.getInt(0));
+            JSONObject k = last(runId, "'checkpoint'");
+            if (k != null) s.append(" (last: ").append(k.optString("line")).append(')');
+            s.append('\n');
+        }
+        c.close();
+        JSONObject o = last(runId, "'output'");
+        if (o != null) {
+            long total = 0;
+            JSONArray files = o.optJSONArray("files");
+            for (int i = 0; files != null && i < files.length(); i++)
+                total += files.optJSONObject(i).optLong("bytes");
+            s.append("Output: ").append(files == null ? 0 : files.length())
+                    .append(" files, ").append(total / 1024).append(" KB\n");
+        }
+        JSONObject f = last(runId, "'failed','dataset_failed'");
+        if (f != null) s.append("Failure (").append(f.optString("kind", "unknown")).append("): ")
+                .append(f.optString("error", "exit " + f.optInt("exit"))).append('\n');
+        return s.toString();
+    }
+
+    void saveRun(JSONObject r) throws Exception {
+        ContentValues v = new ContentValues();
+        v.put("id", r.getString("id"));
+        v.put("status", r.getString("status"));
+        v.put("at", r.optString("created_at"));
+        v.put("json", r.toString());
+        getWritableDatabase().insertWithOnConflict("runs", null, v,
+                SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    void saveEvent(JSONObject e) throws Exception {
+        ContentValues v = new ContentValues();
+        v.put("id", e.getLong("id"));
+        v.put("run_id", e.optString("run_id"));
+        v.put("type", e.getString("type"));
+        v.put("payload", e.optString("payload"));
+        v.put("at", e.optString("created_at"));
+        getWritableDatabase().insertWithOnConflict("events", null, v,
+                SQLiteDatabase.CONFLICT_IGNORE);
+    }
+
+    long lastEvent() {
+        Cursor c = getReadableDatabase().rawQuery("select max(id) from events", null);
+        long n = c.moveToFirst() ? c.getLong(0) : 0;
+        c.close();
+        return n;
+    }
+
+    List<JSONObject> runs() throws Exception {
+        List<JSONObject> out = new ArrayList<JSONObject>();
+        Cursor c = getReadableDatabase().rawQuery(
+                "select json from runs order by at desc", null);
+        while (c.moveToNext()) out.add(new JSONObject(c.getString(0)));
+        c.close();
+        return out;
+    }
+
+    String log(String runId) {
+        StringBuilder s = new StringBuilder();
+        Cursor c = getReadableDatabase().rawQuery("select type, payload from "
+                + "(select * from events where run_id=? order by id desc limit 100) "
+                + "order by id", new String[]{runId});
+        while (c.moveToNext()) {
+            s.append('[').append(c.getString(0)).append("] ");
+            try {
+                JSONObject p = new JSONObject(c.getString(1));
+                if (p.has("lines")) {
+                    for (int i = 0; i < p.getJSONArray("lines").length(); i++)
+                        s.append('\n').append(p.getJSONArray("lines").getString(i));
+                } else s.append(p.toString());
+            } catch (Exception e) {
+                s.append(c.getString(1));
+            }
+            s.append('\n');
+        }
+        c.close();
+        return summary(runId) + "\n" + (s.length() == 0 ? "No events yet." : s.toString());
+    }
+}
+===== FILE: app/src/main/java/com/aegis/ace/MainActivity.java =====
+package com.aegis.ace;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.DialogInterface;
+import android.content.Intent;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.provider.OpenableColumns;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.*;
+import java.io.*;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+public class MainActivity extends Activity {
+    private static final int IMPORT_FILE = 1, UPLOAD_DATA = 2;
+    private static final String[] HW = {"cpu", "t4", "p100"};
+    private static final String[] HW_NAMES = {"CPU", "GPU: 2x T4", "GPU: P100"};
+    private LinearLayout body;
+    private TextView status, conn;
+    private EditText editor;
+    private File openFile;
+    private int tab = 0;
+    private final Handler timer = new Handler();
+    private final Runnable tick = new Runnable() {
+        public void run() {
+            if (tab == 2 && Vault.get(MainActivity.this, "key").length() > 0) sync();
+            timer.postDelayed(this, 60000);
+        }
+    };
+
+    interface Task { Object run() throws Exception; }
+    interface Done { void done(Object result) throws Exception; }
+    interface Click { void click() throws Exception; }
+
+    @Override
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(0xFF0A1638);
+        root.setFitsSystemWindows(true);
+        LinearLayout tabs = new LinearLayout(this);
+        String[] names = {"Notebook", "Data", "Runs", "Setup"};
+        for (int i = 0; i < names.length; i++) {
+            final int n = i;
+            Button btn = new Button(this);
+            btn.setText(names[i]);
+            btn.setAllCaps(false);
+            btn.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { saveFile(); tab = n; draw(); }
+            });
+            tabs.addView(btn, new LinearLayout.LayoutParams(0, -2, 1));
+        }
+        root.addView(tabs);
+        conn = new TextView(this);
+        conn.setPadding(24, 8, 24, 0);
+        conn.setText("● Backend: checking...");
+        root.addView(conn);
+        status = new TextView(this);
+        status.setTextIsSelectable(true);
+        status.setPadding(24, 8, 24, 8);
+        root.addView(status);
+        body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(24, 0, 24, 24);
+        ScrollView sv = new ScrollView(this);
+        sv.addView(body);
+        root.addView(sv);
+        setContentView(root);
+        draw();
+        SyncJob.schedule(this);
+        if (Build.VERSION.SDK_INT >= 33) requestPermissions(
+                new String[]{"android.permission.POST_NOTIFICATIONS"}, 9);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        timer.postDelayed(tick, 60000);
+        ping();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        timer.removeCallbacks(tick);
+        saveFile();
+    }
+
+    // ---------- small UI helpers ----------
+    private void ping() {
+        new Thread(new Runnable() {
+            public void run() {
+                final boolean ok = Vault.get(MainActivity.this, "url").length() > 0
+                        && Api.ping(MainActivity.this);
+                runOnUiThread(new Runnable() {
+                    public void run() {
+                        conn.setText(ok ? "● Backend online" : "● Backend offline (history stays available)");
+                        conn.setTextColor(ok ? 0xFF59D98E : 0xFFFF7A7A);
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void label(String s) {
+        TextView t = new TextView(this);
+        t.setText(s);
+        t.setPadding(0, 16, 0, 8);
+        body.addView(t);
+    }
+
+    private Button button(String s, final Click r) {
+        Button b = new Button(this);
+        b.setText(s);
+        b.setAllCaps(false);
+        b.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                try { r.click(); } catch (Exception e) { status.setText("Error: " + e.getMessage()); }
+            }
+        });
+        body.addView(b);
+        return b;
+    }
+
+    private EditText input(String hint, String value, boolean secret) {
+        EditText e = new EditText(this);
+        e.setHint(hint);
+        e.setText(value);
+        e.setSingleLine(true);
+        if (secret) e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        body.addView(e);
+        return e;
+    }
+
+    private void work(final Task t, final Done d) {
+        status.setText("Working...");
+        new Thread(new Runnable() {
+            public void run() {
+                Object r = null;
+                Exception error = null;
+                try { r = t.run(); } catch (Exception e) { error = e; }
+                final Object result = r;
+                final Exception failed = error;
+                runOnUiThread(new Runnable() {
+                    public void run() {
+                        if (failed != null) { status.setText("Error: " + Api.explain(failed)); return; }
+                        status.setText("Done.");
+                        try { d.done(result); }
+                        catch (Exception e) { status.setText("Error: " + e.getMessage()); }
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private final Done show = new Done() {
+        public void done(Object r) { status.setText(String.valueOf(r)); }
+    };
+
+    private void confirm(String message, String yes, final Click go) {
+        new AlertDialog.Builder(this).setMessage(message).setNegativeButton("Cancel", null)
+                .setPositiveButton(yes, new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        try { go.click(); } catch (Exception e) { status.setText(e.getMessage()); }
+                    }
+                }).show();
+    }
+
+    private void sync() {
+        work(new Task() {
+            public Object run() throws Exception { return Sync.run(MainActivity.this); }
+        }, new Done() {
+            public void done(Object r) throws Exception {
+                if (tab == 2) draw();
+                status.setText(String.valueOf(r));
+            }
+        });
+    }
+
+    private void draw() {
+        body.removeAllViews();
+        try {
+            if (tab == 0) notebookTab();
+            else if (tab == 1) dataTab();
+            else if (tab == 2) runsTab();
+            else setupTab();
+        } catch (Exception e) {
+            status.setText("Error: " + e.getMessage());
+        }
+    }
+
+    // ---------- notebook ----------
+    private SharedPrefs p() { return new SharedPrefs(); }
+
+    private class SharedPrefs {
+        String get(String k, String d) { return Vault.prefs(MainActivity.this).getString(k, d); }
+        void put(String k, String v) { Vault.prefs(MainActivity.this).edit().putString(k, v).apply(); }
+    }
+
+    private String nbName() { return p().get("nb", "Notebook 1"); }
+
+    private File nbDir() {
+        File d = new File(new File(getFilesDir(), "nb"), nbName());
+        d.mkdirs();
+        return d;
+    }
+
+    private File[] nbFiles() {
+        File[] f = nbDir().listFiles();
+        if (f == null || f.length == 0) {
+            try { new File(nbDir(), "training.py").createNewFile(); } catch (IOException ignored) {}
+            f = nbDir().listFiles();
+        }
+        Arrays.sort(f);
+        return f;
+    }
+
+    private String entryName() {
+        String e = p().get("entry:" + nbName(), "");
+        return new File(nbDir(), e).exists() ? e : nbFiles()[0].getName();
+    }
+
+    private void saveFile() {
+        if (openFile == null || editor == null || !openFile.exists()) return;
+        try {
+            FileOutputStream o = new FileOutputStream(openFile);
+            o.write(editor.getText().toString().getBytes("UTF-8"));
+            o.close();
+        } catch (Exception e) {
+            status.setText("Save failed: " + e.getMessage());
+        }
+    }
+
+    private void notebookTab() throws Exception {
+        final File[] files = nbFiles();
+        if (openFile == null || !openFile.exists() || !openFile.getParentFile().equals(nbDir()))
+            openFile = files[0];
+        button("Notebook: " + nbName() + "  (change)", new Click() {
+            public void click() { chooseNotebook(); }
+        });
+        HorizontalScrollView hs = new HorizontalScrollView(this);
+        LinearLayout row = new LinearLayout(this);
+        for (final File f : files) {
+            Button b = new Button(this);
+            b.setAllCaps(false);
+            b.setText((f.getName().equals(entryName()) ? "★ " : "") + f.getName());
+            b.setEnabled(!f.equals(openFile));
+            b.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) { saveFile(); openFile = f; draw(); }
+            });
+            row.addView(b);
+        }
+        Button add = new Button(this);
+        add.setText("+ file");
+        add.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) { newFile(); }
+        });
+        row.addView(add);
+        hs.addView(row);
+        body.addView(hs);
+
+        editor = new EditText(this);
+        editor.setGravity(Gravity.TOP);
+        editor.setTypeface(android.graphics.Typeface.MONOSPACE);
+        editor.setTextSize(12);
+        editor.setMinLines(14);
+        editor.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        editor.setHorizontallyScrolling(true);
+        editor.setText(openFile.length() > 400000 ? "File too large to edit here."
+                : Api.text(new FileInputStream(openFile)));
+        editor.setEnabled(openFile.length() <= 400000);
+        body.addView(editor);
+
+        LinearLayout tools = new LinearLayout(this);
+        tools.addView(small("Paste", new Click() {
+            public void click() {
+                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                if (!cm.hasPrimaryClip() || cm.getPrimaryClip().getItemCount() == 0) return;
+                editor.setText(cm.getPrimaryClip().getItemAt(0).coerceToText(MainActivity.this));
+                saveFile();
+            }
+        }));
+        tools.addView(small("★ Entry", new Click() {
+            public void click() { p().put("entry:" + nbName(), openFile.getName()); draw(); }
+        }));
+        tools.addView(small("Import", new Click() {
+            public void click() { pick(IMPORT_FILE); }
+        }));
+        tools.addView(small("Delete", new Click() {
+            public void click() {
+                confirm("Delete " + openFile.getName() + "?", "Delete", new Click() {
+                    public void click() { openFile.delete(); openFile = null; draw(); }
+                });
+            }
+        }));
+        body.addView(tools);
+
+        label("Hardware");
+        final Spinner sp = new Spinner(this);
+        sp.setAdapter(new ArrayAdapter<String>(this, android.R.layout.simple_spinner_dropdown_item, HW_NAMES));
+        sp.setSelection(Integer.parseInt(p().get("hw:" + nbName(), "0")));
+        sp.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            public void onItemSelected(AdapterView<?> a, View v, int i, long id) {
+                p().put("hw:" + nbName(), "" + i);
+            }
+            public void onNothingSelected(AdapterView<?> a) { }
+        });
+        body.addView(sp);
+        label("Entry file: " + entryName() + "   Data selected: " + selected().length());
+        Button run = button("▶  Run", new Click() {
+            public void click() throws Exception { runNotebook(); }
+        });
+        run.setTextSize(18);
+        label("Each notebook runs as its own Kaggle job. Start one on CPU and another on GPU "
+                + "and both run at the same time (Kaggle's session limits apply).");
+    }
+
+    private Button small(String s, final Click r) {
+        Button b = new Button(this);
+        b.setText(s);
+        b.setAllCaps(false);
+        b.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                try { r.click(); } catch (Exception e) { status.setText("Error: " + e.getMessage()); }
+            }
+        });
+        b.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+        return b;
+    }
+
+    private void chooseNotebook() {
+        File root = new File(getFilesDir(), "nb");
+        String[] dirs = root.list();
+        final List<String> names = new ArrayList<String>(Arrays.asList(dirs == null ? new String[0] : dirs));
+        names.add("+ New notebook");
+        new AlertDialog.Builder(this).setTitle("Notebooks")
+                .setItems(names.toArray(new String[0]), new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int i) {
+                        if (i < names.size() - 1) { saveFile(); p().put("nb", names.get(i)); openFile = null; draw(); }
+                        else newNotebook();
+                    }
+                }).show();
+    }
+
+    private void newNotebook() {
+        final EditText n = new EditText(this);
+        n.setHint("Name");
+        new AlertDialog.Builder(this).setTitle("New notebook").setView(n)
+                .setPositiveButton("Create", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        String s = n.getText().toString().trim().replace("/", "_");
+                        if (s.length() == 0) return;
+                        saveFile();
+                        p().put("nb", s);
+                        openFile = null;
+                        draw();
+                    }
+                }).show();
+    }
+
+    private void newFile() {
+        final EditText n = new EditText(this);
+        n.setHint("e.g. model.py");
+        new AlertDialog.Builder(this).setTitle("New file").setView(n)
+                .setPositiveButton("Create", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        String s = n.getText().toString().trim();
+                        if (!s.matches("[\\w.-]{1,64}")) { status.setText("Use letters, digits, . - _ only."); return; }
+                        saveFile();
+                        openFile = new File(nbDir(), s);
+                        try { openFile.createNewFile(); } catch (IOException ignored) {}
+                        draw();
+                    }
+                }).show();
+    }
+
+    private void runNotebook() throws Exception {
+        saveFile();
+        final String entry = entryName();
+        final int hw = Integer.parseInt(p().get("hw:" + nbName(), "0"));
+        final JSONArray data = selected();
+        final JSONObject extra = new JSONObject();
+        for (File f : nbFiles()) {
+            if (f.getName().equals(entry) || f.length() > 200000) continue;
+            extra.put(f.getName(), Api.text(new FileInputStream(f)));
+        }
+        confirm("Run " + entry + " on " + HW_NAMES[hw] + " with " + data.length() + " datasets"
+                + (extra.length() > 0 ? " and " + extra.length() + " extra files" : "") + "?", "Run", new Click() {
+            public void click() {
+                work(new Task() {
+                    public Object run() throws Exception {
+                        JSONObject s = (JSONObject) Api.call(MainActivity.this, "save_script",
+                                new JSONObject().put("name", entry).put("content",
+                                        Api.text(new FileInputStream(new File(nbDir(), entry)))));
+                        return Api.call(MainActivity.this, "submit", new JSONObject()
+                                .put("script_id", s.getString("id")).put("datasets", data)
+                                .put("hardware", HW[hw]).put("files", extra).put("max_gb", 10));
+                    }
+                }, show);
+            }
+        });
+    }
+
+    // ---------- data ----------
+    private JSONArray selected() throws Exception {
+        return new JSONArray(Vault.prefs(this).getString("data", "[]"));
+    }
+
+    private void select(String type, String id) throws Exception {
+        JSONArray a = selected();
+        for (int i = 0; i < a.length(); i++)
+            if (a.getJSONObject(i).getString("id").equals(id)) return;
+        a.put(new JSONObject().put("type", type).put("id", id));
+        Vault.prefs(this).edit().putString("data", a.toString()).apply();
+    }
+
+    private void dataTab() throws Exception {
+        final EditText q = input("Search words, e.g. folklore", "", false);
+        button("Search datasets", new Click() {
+            public void click() { search("search_datasets", q.getText().toString()); }
+        });
+        button("Find datasets named by models", new Click() {
+            public void click() { search("datasets_from_models", q.getText().toString()); }
+        });
+        final EditText add = input("org/name, kaggle:user/slug or https://...", "", false);
+        button("Add source", new Click() {
+            public void click() throws Exception {
+                String s = add.getText().toString().trim();
+                if (s.length() == 0) return;
+                if (s.startsWith("https://")) select("url", s);
+                else if (s.startsWith("kaggle:")) select("kaggle", s.substring(7));
+                else select("hf", s);
+                draw();
+            }
+        });
+        button("Browse by domain (incl. stories)", new Click() {
+            public void click() { browse(); }
+        });
+        button("My catalogue", new Click() {
+            public void click() throws Exception { showCatalogue(); }
+        });
+        button("Upload my own file", new Click() {
+            public void click() { pick(UPLOAD_DATA); }
+        });
+        label("Selected (tap to remove):");
+        final JSONArray a = selected();
+        for (int i = 0; i < a.length(); i++) {
+            final int n = i;
+            button(a.getJSONObject(i).getString("type") + ": " + a.getJSONObject(i).getString("id"),
+                    new Click() {
+                public void click() {
+                    a.remove(n);
+                    Vault.prefs(MainActivity.this).edit().putString("data", a.toString()).apply();
+                    draw();
+                }
+            });
+        }
+    }
+
+    private void search(final String op, final String q) {
+        work(new Task() {
+            public Object run() throws Exception {
+                return Api.call(MainActivity.this, op, new JSONObject().put("q", q));
+            }
+        }, new Done() {
+            public void done(Object r) throws Exception {
+                showDatasets((JSONArray) r, q);
+            }
+        });
+    }
+
+    /** Shows datasets with licence and access info; chosen ones are selected and catalogued. */
+    private void showDatasets(final JSONArray a, final String domain) throws Exception {
+        final String[] ids = new String[a.length()], labels = new String[a.length()];
+        final boolean[] on = new boolean[a.length()];
+        JSONArray chosen = selected();
+        for (int i = 0; i < ids.length; i++) {
+            JSONObject d = a.get(i) instanceof JSONObject ? a.getJSONObject(i)
+                    : new JSONObject().put("id", a.getString(i));
+            ids[i] = d.getString("id");
+            labels[i] = ids[i] + (d.has("license") ? "   [" + d.getString("license") + "]" : "")
+                    + (d.optBoolean("gated") ? "   LOCKED: needs access" : "");
+            for (int k = 0; k < chosen.length(); k++)
+                if (chosen.getJSONObject(k).getString("id").equals(ids[i])) on[i] = true;
+            Db.get(this).saveCatalog(ids[i], d.optString("license", "unknown"),
+                    d.optBoolean("gated"), domain);
+        }
+        new AlertDialog.Builder(this).setTitle(ids.length + " datasets (check your licence terms)")
+                .setMultiChoiceItems(labels, on, new DialogInterface.OnMultiChoiceClickListener() {
+                    public void onClick(DialogInterface d, int i, boolean c) { on[i] = c; }
+                })
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Apply", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        try {
+                            JSONArray now = new JSONArray();
+                            JSONArray old = selected();
+                            for (int k = 0; k < old.length(); k++) {
+                                boolean listed = false;
+                                for (String id : ids) if (id.equals(old.getJSONObject(k).getString("id"))) listed = true;
+                                if (!listed) now.put(old.getJSONObject(k));
+                            }
+                            Vault.prefs(MainActivity.this).edit().putString("data", now.toString()).apply();
+                            for (int i = 0; i < ids.length; i++) if (on[i]) select("hf", ids[i]);
+                            draw();
+                        } catch (Exception e) { status.setText("Error: " + e.getMessage()); }
+                    }
+                }).show();
+    }
+
+    private void browse() {
+        work(new Task() {
+            public Object run() throws Exception { return Api.call(MainActivity.this, "domains", null); }
+        }, new Done() {
+            public void done(Object r) throws Exception {
+                JSONArray a = (JSONArray) r;
+                final String[] names = new String[a.length()];
+                for (int i = 0; i < names.length; i++) names[i] = a.getString(i);
+                new AlertDialog.Builder(MainActivity.this).setTitle("Browse by domain")
+                        .setItems(names, new DialogInterface.OnClickListener() {
+                            public void onClick(DialogInterface d, final int i) {
+                                work(new Task() {
+                                    public Object run() throws Exception {
+                                        return Api.call(MainActivity.this, "browse",
+                                                new JSONObject().put("domain", names[i]));
+                                    }
+                                }, new Done() {
+                                    public void done(Object r) throws Exception {
+                                        showDatasets((JSONArray) r, names[i]);
+                                    }
+                                });
+                            }
+                        }).show();
+            }
+        });
+    }
+
+    private void showCatalogue() throws Exception {
+        List<JSONObject> all = Db.get(this).catalog();
+        JSONArray a = new JSONArray();
+        for (JSONObject o : all) a.put(o);
+        if (a.length() == 0) { status.setText("Catalogue is empty. Search or browse first."); return; }
+        showDatasets(a, "catalogue");
+    }
+
+    // ---------- runs ----------
+    private void runsTab() throws Exception {
+        button("Sync now", new Click() { public void click() { sync(); } });
+        long at = Vault.prefs(this).getLong("synced", 0);
+        label(at == 0 ? "Never synced." : "Last sync: " + new java.util.Date(at));
+        for (final JSONObject r : Db.get(this).runs()) {
+            JSONObject cfg = r.optJSONObject("config");
+            int pct = Db.get(this).progress(r.getString("id"));
+            String kind = Db.get(this).failureKind(r.getString("id"));
+            button(r.getString("status") + (kind.length() > 0 ? " (" + kind + ")" : "")
+                    + (pct >= 0 ? "  " + pct + "%" : "")
+                    + "  " + (cfg == null ? "" : cfg.optString("hardware", ""))
+                    + "  " + r.getString("id").substring(0, 8) + "\n" + r.optString("created_at"),
+                    new Click() { public void click() throws Exception { open(r); } });
+        }
+    }
+
+    private void open(final JSONObject r) throws Exception {
+        final String id = r.getString("id");
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(32, 16, 32, 0);
+        int pct = Db.get(this).progress(id);
+        if (pct >= 0) {
+            ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+            bar.setMax(100);
+            bar.setProgress(pct);
+            box.addView(bar);
+        }
+        TextView log = new TextView(this);
+        log.setText(Db.get(this).log(id));
+        log.setTextIsSelectable(true);
+        ScrollView logScroll = new ScrollView(this);
+        logScroll.addView(log);
+        box.addView(logScroll);
+        AlertDialog.Builder b = new AlertDialog.Builder(this).setTitle(r.getString("status")
+                + (pct >= 0 ? "  " + pct + "%" : "")).setView(box).setNegativeButton("Close", null);
+        if (r.getString("status").equals("pending_approval")) {
+            b.setPositiveButton("Approve", decide("approve", id));
+            b.setNeutralButton("Reject", decide("reject", id));
+        } else {
+            b.setPositiveButton("Run again", new DialogInterface.OnClickListener() {
+                public void onClick(DialogInterface d, int w) {
+                    work(new Task() {
+                        public Object run() throws Exception {
+                            return Sync.resubmit(MainActivity.this, r, java.util.UUID.randomUUID().toString());
+                        }
+                    }, show);
+                }
+            });
+        }
+        b.show();
+    }
+
+    private DialogInterface.OnClickListener decide(final String op, final String id) {
+        return new DialogInterface.OnClickListener() {
+            public void onClick(DialogInterface d, int w) {
+                work(new Task() {
+                    public Object run() throws Exception {
+                        return Api.call(MainActivity.this, op, new JSONObject().put("run_id", id));
+                    }
+                }, show);
+            }
+        };
+    }
+
+    // ---------- setup ----------
+    private final String[] vaultKeys = {"cft", "cfa", "ku", "kt", "hf", "sbt", "sbr"};
+    private final String[] vaultHints = {"Cloudflare API token", "Cloudflare account ID (optional)",
+            "Kaggle username", "Kaggle API token", "Hugging Face token",
+            "Supabase access token (optional, for backup)", "Supabase project ref (optional)"};
+    private final boolean[] vaultSecret = {true, false, false, true, true, true, false};
+    private EditText[] vaultInputs;
+
+    private void saveVault() throws Exception {
+        for (int i = 0; i < vaultKeys.length; i++) {
+            String s = vaultInputs[i].getText().toString().trim();
+            if (s.length() > 0) Vault.put(this, vaultKeys[i], s);
+            if (vaultSecret[i]) vaultInputs[i].setText("");
+        }
+    }
+
+    private void setupTab() {
+        label("Vault (secret fields stay blank once saved)");
+        vaultInputs = new EditText[vaultKeys.length];
+        for (int i = 0; i < vaultKeys.length; i++)
+            vaultInputs[i] = input(vaultHints[i], vaultSecret[i] ? "" : Vault.get(this, vaultKeys[i]), vaultSecret[i]);
+        button("Save to Vault", new Click() {
+            public void click() throws Exception { saveVault(); status.setText("Saved."); }
+        });
+        button("Set up backend", new Click() {
+            public void click() throws Exception {
+                saveVault();
+                status.setText("Starting...");
+                new Thread(new Runnable() {
+                    public void run() {
+                        String r;
+                        try {
+                            r = Setup.deploy(MainActivity.this, new Setup.Say() {
+                                public void say(final String s) {
+                                    runOnUiThread(new Runnable() { public void run() { status.setText(s); } });
+                                }
+                            });
+                        } catch (Exception e) { r = "Setup failed: " + e.getMessage(); }
+                        final String out = r;
+                        runOnUiThread(new Runnable() { public void run() { status.setText(out); } });
+                    }
+                }).start();
+            }
+        });
+        button("Test connection", new Click() {
+            public void click() throws Exception {
+                saveVault();
+                work(new Task() {
+                    public Object run() throws Exception {
+                        Api.call(MainActivity.this, "runs", null);
+                        return "Connected to " + Vault.get(MainActivity.this, "url");
+                    }
+                }, show);
+            }
+        });
+        label("Connect Claude, ChatGPT or another AI");
+        button("Allow an AI to connect", new Click() {
+            public void click() {
+                work(new Task() {
+                    public Object run() throws Exception {
+                        return Api.call(MainActivity.this, "pair", null);
+                    }
+                }, new Done() {
+                    public void done(Object r) throws Exception {
+                        status.setText("Pairing code (10 min, one use):\n" + ((JSONObject) r).getString("code")
+                                + "\n\nIn the AI app, add a custom connector with this address:\n"
+                                + Vault.get(MainActivity.this, "url") + "/mcp\n"
+                                + "When its sign-in page opens, enter the code.");
+                    }
+                });
+            }
+        });
+        final EditText agent = input("Agent name (for a manual key)", "", false);
+        button("Create agent key (30 days)", new Click() {
+            public void click() {
+                final String n = agent.getText().toString().trim();
+                if (n.length() == 0) return;
+                work(new Task() {
+                    public Object run() throws Exception {
+                        return Api.call(MainActivity.this, "create_agent", new JSONObject().put("name", n).put("days", 30));
+                    }
+                }, new Done() {
+                    public void done(Object r) throws Exception {
+                        status.setText("Copy now, shown once:\n" + ((JSONObject) r).getString("token"));
+                    }
+                });
+            }
+        });
+        button("Connected agents (tap to revoke)", new Click() {
+            public void click() {
+                work(new Task() {
+                    public Object run() throws Exception { return Api.call(MainActivity.this, "agents", null); }
+                }, new Done() {
+                    public void done(Object r) throws Exception {
+                        final JSONArray a = (JSONArray) r;
+                        List<String> names = new ArrayList<String>();
+                        for (int i = 0; i < a.length(); i++) names.add(a.getJSONObject(i).getString("name"));
+                        new AlertDialog.Builder(MainActivity.this).setTitle("Revoke which?")
+                                .setItems(names.toArray(new String[0]), new DialogInterface.OnClickListener() {
+                                    public void onClick(DialogInterface d, final int i) {
+                                        work(new Task() {
+                                            public Object run() throws Exception {
+                                                Api.call(MainActivity.this, "revoke_agent",
+                                                        new JSONObject().put("id", a.getJSONObject(i).getString("id")));
+                                                return "Revoked.";
+                                            }
+                                        }, show);
+                                    }
+                                }).setNegativeButton("Cancel", null).show();
+                    }
+                });
+            }
+        });
+        button("Self-test all connections", new Click() {
+            public void click() {
+                work(new Task() {
+                    public Object run() throws Exception {
+                        JSONObject r = (JSONObject) Api.call(MainActivity.this, "selftest", null);
+                        StringBuilder s = new StringBuilder();
+                        java.util.Iterator<String> it = r.keys();
+                        while (it.hasNext()) {
+                            String k = it.next();
+                            JSONObject c = r.getJSONObject(k);
+                            s.append(c.getBoolean("ok") ? "PASS  " : "FAIL  ").append(k)
+                                    .append(": ").append(c.getString("detail")).append('\n');
+                        }
+                        return s.toString();
+                    }
+                }, show);
+            }
+        });
+        label("Backup (Supabase)");
+        button("Backup status", new Click() {
+            public void click() { callShow("backup_status"); }
+        });
+        button("Back up everything now", new Click() {
+            public void click() { callShow("backup_now"); }
+        });
+        button("Restore from backup", new Click() {
+            public void click() {
+                confirm("Copy the backup into the main database?", "Restore", new Click() {
+                    public void click() { callShow("restore"); }
+                });
+            }
+        });
+    }
+
+    private void callShow(final String op) {
+        work(new Task() {
+            public Object run() throws Exception { return Api.call(MainActivity.this, op, null); }
+        }, show);
+    }
+
+    // ---------- file picking ----------
+    private void pick(int code) {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        startActivityForResult(i, code);
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        if (res != RESULT_OK || data == null) return;
+        try {
+            Uri uri = data.getData();
+            Cursor cur = getContentResolver().query(uri, null, null, null, null);
+            cur.moveToFirst();
+            String name = cur.getString(cur.getColumnIndex(OpenableColumns.DISPLAY_NAME))
+                    .replaceAll("[^\\w.-]", "_");
+            cur.close();
+            if (req == IMPORT_FILE) {
+                File f = new File(nbDir(), name);
+                Api.copy(getContentResolver().openInputStream(uri), new FileOutputStream(f));
+                openFile = f;
+                tab = 0;
+                draw();
+                return;
+            }
+            final File f = new File(getCacheDir(), name);
+            Api.copy(getContentResolver().openInputStream(uri), new FileOutputStream(f));
+            confirm("Upload " + name + " (" + (f.length() / 1024 + 1) + " KB) to Kaggle?", "Upload", new Click() {
+                public void click() {
+                    work(new Task() {
+                        public Object run() throws Exception { return Api.upload(MainActivity.this, f); }
+                    }, new Done() {
+                        public void done(Object id) throws Exception {
+                            select("kaggle", (String) id);
+                            draw();
+                            status.setText("Uploaded. Give Kaggle a few minutes before using it.");
+                        }
+                    });
+                }
+            });
+        } catch (Exception e) {
+            status.setText("Import failed: " + e.getMessage());
+        }
+    }
+}
+===== FILE: app/src/main/java/com/aegis/ace/Setup.java =====
+package com.aegis.ace;
+
+import android.content.Context;
+import java.io.*;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.security.SecureRandom;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+/** Deploys the backend to Cloudflare (D1 database + Worker) using the tokens in the Vault. */
+public class Setup {
+    interface Say { void say(String s); }
+
+    private static String asset(Context c, String name) throws IOException {
+        return Api.text(c.getAssets().open(name));
+    }
+
+    private static JSONObject request(String method, String url, String bearer,
+            byte[] body, String type) throws Exception {
+        HttpURLConnection h = (HttpURLConnection) new URL(url).openConnection();
+        h.setRequestMethod(method);
+        h.setConnectTimeout(30000);
+        h.setReadTimeout(120000);
+        h.setRequestProperty("Authorization", "Bearer " + bearer);
+        if (body != null) {
+            h.setDoOutput(true);
+            h.setRequestProperty("Content-Type", type);
+            OutputStream o = h.getOutputStream();
+            o.write(body);
+            o.close();
+        }
+        int code = h.getResponseCode();
+        InputStream in = code < 400 ? h.getInputStream() : h.getErrorStream();
+        String res = in == null ? "" : Api.text(in);
+        if (code >= 400) throw new IOException("HTTP " + code + " " + res);
+        return res.trim().startsWith("[") ? new JSONObject().put("result", new JSONArray(res))
+                : new JSONObject(res.length() == 0 ? "{}" : res);
+    }
+
+    private static JSONObject cf(Context c, String method, String path, JSONObject body)
+            throws Exception {
+        JSONObject r = request(method, "https://api.cloudflare.com/client/v4" + path,
+                Vault.get(c, "cft"), body == null ? null : body.toString().getBytes("UTF-8"),
+                "application/json");
+        if (!r.optBoolean("success", false)) throw new IOException("Cloudflare: "
+                + r.optJSONArray("errors"));
+        return r;
+    }
+
+    private static JSONObject supabase(Context c, String method, String path, JSONObject body)
+            throws Exception {
+        return request(method, "https://api.supabase.com/v1" + path, Vault.get(c, "sbt"),
+                body == null ? null : body.toString().getBytes("UTF-8"), "application/json");
+    }
+
+    static String randomHex(int bytes) {
+        byte[] b = new byte[bytes];
+        new SecureRandom().nextBytes(b);
+        StringBuilder s = new StringBuilder();
+        for (byte x : b) s.append(String.format("%02x", x));
+        return s.toString();
+    }
+
+    static String deploy(Context c, Say say) throws Exception {
+        String[] need = {"cft", "ku", "kt", "hf"};
+        String[] names = {"Cloudflare token", "Kaggle username", "Kaggle token", "Hugging Face token"};
+        for (int i = 0; i < need.length; i++)
+            if (Vault.get(c, need[i]).length() == 0) throw new IOException("Missing: " + names[i]);
+
+        say.say("1/8 Finding your Cloudflare account...");
+        String account = Vault.get(c, "cfa");
+        if (account.length() == 0) {
+            JSONArray a = cf(c, "GET", "/accounts", null).getJSONArray("result");
+            if (a.length() == 0) throw new IOException("No Cloudflare account found. Enter its ID.");
+            account = a.getJSONObject(0).getString("id");
+            Vault.put(c, "cfa", account);
+        }
+        String base = "/accounts/" + account;
+
+        say.say("2/8 Preparing the database...");
+        String dbId = null;
+        JSONArray dbs = cf(c, "GET", base + "/d1/database?name=ace", null).getJSONArray("result");
+        for (int i = 0; i < dbs.length(); i++)
+            if (dbs.getJSONObject(i).getString("name").equals("ace"))
+                dbId = dbs.getJSONObject(i).getString("uuid");
+        if (dbId == null) dbId = cf(c, "POST", base + "/d1/database",
+                new JSONObject().put("name", "ace")).getJSONObject("result").getString("uuid");
+
+        say.say("3/8 Creating tables...");
+        for (String sql : asset(c, "d1.sql").split(";\n")) {
+            if (sql.trim().length() == 0) continue;
+            cf(c, "POST", base + "/d1/database/" + dbId + "/query",
+                    new JSONObject().put("sql", sql.trim()));
+        }
+
+        say.say("4/8 Checking your workers.dev address...");
+        String sub = "";
+        try {
+            sub = cf(c, "GET", base + "/workers/subdomain", null)
+                    .getJSONObject("result").optString("subdomain", "");
+        } catch (Exception ignored) {}
+        if (sub.length() == 0) {
+            sub = "ace-" + randomHex(3);
+            cf(c, "PUT", base + "/workers/subdomain", new JSONObject().put("subdomain", sub));
+        }
+
+        String sbUrl = "", sbKey = "";
+        if (Vault.get(c, "sbt").length() > 0) {
+            say.say("5/8 Setting up the Supabase backup...");
+            String ref = Vault.get(c, "sbr");
+            if (ref.length() == 0) {
+                JSONArray p = supabase(c, "GET", "/projects", null).getJSONArray("result");
+                if (p.length() != 1) throw new IOException(
+                        "Enter your Supabase project ref (you have " + p.length() + " projects).");
+                ref = p.getJSONObject(0).getString("id");
+            }
+            supabase(c, "POST", "/projects/" + ref + "/database/query",
+                    new JSONObject().put("query", asset(c, "backup.sql")));
+            JSONArray keys = supabase(c, "GET", "/projects/" + ref + "/api-keys?reveal=true", null)
+                    .getJSONArray("result");
+            for (int i = 0; i < keys.length(); i++) {
+                JSONObject k = keys.getJSONObject(i);
+                if (k.optString("name").equals("service_role") || sbKey.length() == 0
+                        && k.optString("type").equals("secret")) sbKey = k.getString("api_key");
+            }
+            if (sbKey.length() == 0) throw new IOException("No Supabase service key found.");
+            sbUrl = "https://" + ref + ".supabase.co";
+        } else say.say("5/8 No Supabase token: skipping the backup.");
+
+        say.say("6/8 Uploading the backend...");
+        if (Vault.get(c, "key").length() == 0) Vault.put(c, "key", randomHex(32));
+        JSONArray bindings = new JSONArray()
+                .put(new JSONObject().put("type", "d1").put("name", "DB").put("id", dbId));
+        String[][] secrets = {{"ACE_KEY", Vault.get(c, "key")}, {"KAGGLE_USER", Vault.get(c, "ku")},
+                {"KAGGLE_TOKEN", Vault.get(c, "kt")}, {"HF_TOKEN", Vault.get(c, "hf")},
+                {"SB_URL", sbUrl}, {"SB_KEY", sbKey}};
+        for (String[] s : secrets) if (s[1].length() > 0)
+            bindings.put(new JSONObject().put("type", "secret_text").put("name", s[0]).put("text", s[1]));
+        JSONObject meta = new JSONObject().put("main_module", "worker.js")
+                .put("compatibility_date", "2025-06-01").put("bindings", bindings);
+        String boundary = "----ace" + randomHex(8);
+        ByteArrayOutputStream body = new ByteArrayOutputStream();
+        String head = "--" + boundary + "\r\nContent-Disposition: form-data; name=\"metadata\"\r\n"
+                + "Content-Type: application/json\r\n\r\n" + meta + "\r\n--" + boundary
+                + "\r\nContent-Disposition: form-data; name=\"worker.js\"; filename=\"worker.js\"\r\n"
+                + "Content-Type: application/javascript+module\r\n\r\n" + asset(c, "worker.js")
+                + "\r\n--" + boundary + "--\r\n";
+        body.write(head.getBytes("UTF-8"));
+        JSONObject up = request("PUT", "https://api.cloudflare.com/client/v4" + base
+                + "/workers/scripts/ace", Vault.get(c, "cft"), body.toByteArray(),
+                "multipart/form-data; boundary=" + boundary);
+        if (!up.optBoolean("success", false)) throw new IOException("Upload failed: " + up);
+
+        say.say("7/8 Switching on the web address...");
+        cf(c, "POST", base + "/workers/scripts/ace/subdomain",
+                new JSONObject().put("enabled", true));
+        String url = "https://ace." + sub + ".workers.dev";
+        Vault.put(c, "url", url);
+
+        say.say("8/8 Testing " + url + " ...");
+        for (int i = 0; i < 15; i++) {
+            try {
+                request("GET", url + "/health", Vault.get(c, "key"), null, null);
+                return "Backend is live:\n" + url + (sbUrl.length() > 0 ? "\nSupabase backup is on." : "");
+            } catch (Exception e) {
+                Thread.sleep(4000);
+            }
+        }
+        throw new IOException("Deployed, but " + url + " is not answering yet. Try Test again in a minute.");
+    }
+}
+===== FILE: app/src/main/java/com/aegis/ace/Sync.java =====
+package com.aegis.ace;
+
+import android.app.*;
+import android.content.*;
+import android.os.Build;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.UUID;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+public class Sync {
+    static synchronized String run(Context c) throws Exception {
+        Db db = Db.get(c);
+        Set<String> paused = new HashSet<String>(
+                Vault.prefs(c).getStringSet("paused", new HashSet<String>()));
+        boolean first = db.lastEvent() == 0;
+        int count = 0;
+        JSONArray a;
+        do {
+            a = (JSONArray) Api.call(c, "events",
+                    new JSONObject().put("after", db.lastEvent()));
+            for (int i = 0; i < a.length(); i++) {
+                JSONObject e = a.getJSONObject(i);
+                String type = e.getString("type");
+                if (type.equals("log") && e.optString("payload").contains("PAUSED: push again")) {
+                    paused.add(e.getString("run_id"));
+                    Vault.prefs(c).edit().putStringSet("paused",
+                            new HashSet<String>(paused)).apply();
+                }
+                if (!first && (type.equals("completed") || type.endsWith("failed")))
+                    notify(c, "Run " + type.replace('_', ' '));
+                db.saveEvent(e);
+                count++;
+            }
+        } while (a.length() == 200);
+
+        JSONArray runs = (JSONArray) Api.call(c, "runs", null);
+        for (int i = 0; i < runs.length(); i++) {
+            JSONObject r = runs.getJSONObject(i);
+            String s = r.getString("status");
+            if (s.equals("queued") || s.equals("running"))
+                r = (JSONObject) Api.call(c, "status",
+                        new JSONObject().put("run_id", r.getString("id")));
+            db.saveRun(r);
+            if (paused.contains(r.getString("id")) && r.getString("status").equals("completed")) {
+                resubmit(c, r, UUID.nameUUIDFromBytes(r.getString("id").getBytes("UTF-8")).toString());
+                paused.remove(r.getString("id"));
+                Vault.prefs(c).edit().putStringSet("paused",
+                        new HashSet<String>(paused)).apply();
+            }
+        }
+        Vault.prefs(c).edit().putLong("synced", System.currentTimeMillis()).apply();
+        return count + " new events.";
+    }
+
+    static Object resubmit(Context c, JSONObject r, String id) throws Exception {
+        JSONObject cfg = r.getJSONObject("config");
+        return Api.call(c, "submit", new JSONObject().put("run_id", id)
+                .put("script_id", r.getString("script_id"))
+                .put("datasets", r.getJSONArray("datasets"))
+                .put("hardware", cfg.optString("hardware", "cpu"))
+                .put("files", cfg.optJSONObject("files"))
+                .put("max_gb", cfg.optDouble("max_gb", 10)));
+    }
+
+    static void notify(Context c, String text) {
+        NotificationManager m = (NotificationManager)
+                c.getSystemService(Context.NOTIFICATION_SERVICE);
+        Notification.Builder b;
+        if (Build.VERSION.SDK_INT >= 26) {
+            m.createNotificationChannel(new NotificationChannel("ace", "Training",
+                    NotificationManager.IMPORTANCE_DEFAULT));
+            b = new Notification.Builder(c, "ace");
+        } else b = new Notification.Builder(c);
+        b.setSmallIcon(R.drawable.icon).setContentTitle("ACE").setContentText(text)
+                .setAutoCancel(true).setContentIntent(PendingIntent.getActivity(c, 0,
+                        new Intent(c, MainActivity.class), PendingIntent.FLAG_IMMUTABLE));
+        m.notify((int) System.currentTimeMillis(), b.build());
+    }
+}
+===== FILE: app/src/main/java/com/aegis/ace/SyncJob.java =====
+package com.aegis.ace;
+
+import android.app.job.*;
+import android.content.ComponentName;
+import android.content.Context;
+
+public class SyncJob extends JobService {
+    static void schedule(Context c) {
+        ((JobScheduler) c.getSystemService(Context.JOB_SCHEDULER_SERVICE)).schedule(
+                new JobInfo.Builder(1, new ComponentName(c, SyncJob.class))
+                        .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                        .setPeriodic(15 * 60 * 1000L).setPersisted(true).build());
+    }
+
+    @Override
+    public boolean onStartJob(final JobParameters p) {
+        new Thread(new Runnable() {
+            public void run() {
+                try { Sync.run(SyncJob.this); } catch (Exception ignored) {}
+                jobFinished(p, false);
+            }
+        }).start();
+        return true;
+    }
+
+    @Override
+    public boolean onStopJob(JobParameters p) {
+        return true;
+    }
+}
+===== FILE: app/src/main/java/com/aegis/ace/Vault.java =====
+package com.aegis.ace;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.util.Base64;
+import java.security.KeyStore;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
+
+public class Vault {
+    static SharedPreferences prefs(Context c) {
+        return c.getSharedPreferences("ace", Context.MODE_PRIVATE);
+    }
+
+    private static synchronized SecretKey key() throws Exception {
+        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+        ks.load(null);
+        if (ks.containsAlias("ace")) return (SecretKey) ks.getKey("ace", null);
+        KeyGenerator g = KeyGenerator.getInstance("AES", "AndroidKeyStore");
+        g.init(new KeyGenParameterSpec.Builder("ace",
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes("GCM").setEncryptionPaddings("NoPadding").build());
+        return g.generateKey();
+    }
+
+    static void put(Context c, String name, String value) throws Exception {
+        Cipher ci = Cipher.getInstance("AES/GCM/NoPadding");
+        ci.init(Cipher.ENCRYPT_MODE, key());
+        byte[] enc = ci.doFinal(value.getBytes("UTF-8"));
+        prefs(c).edit().putString(name, Base64.encodeToString(ci.getIV(), Base64.NO_WRAP)
+                + ":" + Base64.encodeToString(enc, Base64.NO_WRAP)).apply();
+    }
+
+    static String get(Context c, String name) {
+        try {
+            String[] p = prefs(c).getString(name, "").split(":");
+            Cipher ci = Cipher.getInstance("AES/GCM/NoPadding");
+            ci.init(Cipher.DECRYPT_MODE, key(),
+                    new GCMParameterSpec(128, Base64.decode(p[0], Base64.NO_WRAP)));
+            return new String(ci.doFinal(Base64.decode(p[1], Base64.NO_WRAP)), "UTF-8");
+        } catch (Exception e) {
+            return "";
+        }
+    }
+}
+===== FILE: app/src/main/res/drawable/icon.xml =====
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp" android:height="48dp" android:viewportWidth="48" android:viewportHeight="48">
+    <path android:fillColor="#0A1638" android:pathData="M0,0h48v48H0z"/>
+    <path android:fillColor="#4DA3FF" android:pathData="M24,8L40,40H32L24,23L16,40H8z"/>
+</vector>
+===== FILE: app/src/main/res/values/styles.xml =====
+<resources>
+    <style name="Ace" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0A1638</item>
+        <item name="android:colorBackground">#0A1638</item>
+        <item name="android:statusBarColor">#0A1638</item>
+        <item name="android:navigationBarColor">#0A1638</item>
+        <item name="android:colorAccent">#4DA3FF</item>
+    </style>
+</resources>
