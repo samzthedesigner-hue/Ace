@@ -511,7 +511,7 @@ async function push(env, run, origin) {
   } catch (e) {
     // A timeout/database failure after Kaggle accepted the push must not be
     // reported as a definite submission failure. Reconcile against Kaggle.
-    if (name && pushAccepted) {
+    if (name) {
       try {
         const k = await kaggle(env, `kernels/status?userName=${env.KAGGLE_USER}&kernelSlug=${name}`);
         const state = String(k.status || "").toUpperCase();
