@@ -79,7 +79,9 @@ datasets:read  search_datasets {q}, browse {domain}, domains, datasets_from_mode
 train:submit   submit {script_id, datasets[], hardware cpu|t4|p100, files{}, max_gb, run_id?}
                Agents: the run waits in pending_approval until the owner approves
                (unless the key also has train:auto).
-owner only     approve, reject, cancel_run, pair, create_agent, agents, revoke_agent, upload_start,
+train:control  pause_run, resume_run, cancel_run; controls only runs submitted by that same key.
+               Existing keys with train:submit receive this scope automatically; no key regeneration needed.
+owner only     approve, reject, pair, create_agent, agents, revoke_agent, upload_start,
                upload_finish, backup_status, backup_now, restore, selftest
 
 Agents can never run shell commands or touch the phone's files: only the operations above exist.
@@ -670,22 +672,25 @@ const OPS = {
     await addEvent(env, id, "job_submitted", { by: who.name, hardware });
     return auto ? push(env, await getRun(env, id), origin)
       : { run_id: id, status: "pending_approval" }; }),
-  pause_run: op("owner", { run_id: str }, async (env, a) => {
+  pause_run: op("train:control", { run_id: str }, async (env, a, who) => {
     const run = await getRun(env, a.run_id);
+    if (!who.owner && run.requested_by !== who.name) throw new Fail("not permitted to control another agent run", 403);
     if (run.status !== "running") throw new Fail("run must be running before it can be paused");
     await addEvent(env, run.id, "pause_requested", { requested_at: now() });
     return { run_id: run.id, status: "pause_requested",
       message: "ACE will pause the training process; Kaggle retains the session and GPU allocation." };
   }),
-  resume_run: op("owner", { run_id: str }, async (env, a) => {
+  resume_run: op("train:control", { run_id: str }, async (env, a, who) => {
     const run = await getRun(env, a.run_id);
+    if (!who.owner && run.requested_by !== who.name) throw new Fail("not permitted to control another agent run", 403);
     if (run.status !== "paused") throw new Fail("run is not paused");
     await addEvent(env, run.id, "resume_requested", { requested_at: now() });
     return { run_id: run.id, status: "resume_requested", message: "ACE will resume the training process." };
   }),
-  cancel_run: op("owner", { run_id: str }, async (env, a) => {
+  cancel_run: op("train:control", { run_id: str }, async (env, a, who) => {
     const run = await getRun(env, a.run_id);
     if (!run) throw new Fail("run not found", 404);
+    if (!who.owner && run.requested_by !== who.name) throw new Fail("not permitted to control another agent run", 403);
     if (!["queued", "running", "paused", "submission_uncertain"].includes(run.status))
       throw new Fail("run is not active; current status is " + run.status);
     if (!run.kernel) throw new Fail("Kaggle kernel reference is missing; refusing an unsafe cancellation");
@@ -838,7 +843,7 @@ async function hfSearch(q, limit = 30) {
     license: ((d.tags || []).find(t => t.startsWith("license:")) || "license:unknown").slice(8) }));
 }
 const SCOPES = ["status:read", "logs:read", "history:read", "scripts:read", "scripts:write",
-  "datasets:read", "train:submit"];
+  "datasets:read", "train:submit", "train:control"];
 
 async function auth(req, env) {
   const token = (req.headers.get("authorization") || "").replace(/^Bearer /, "");
@@ -847,7 +852,12 @@ async function auth(req, env) {
   if (h === await sha(env.ACE_KEY)) return { name: "owner", owner: true, scopes: [] };
   const [a] = await all(env, "SELECT * FROM agents WHERE token_hash=? AND revoked=0", h);
   if (!a || new Date(a.expires_at) < new Date()) throw new Fail("unauthorised", 401);
-  return { name: "agent:" + a.name, owner: false, scopes: pj(a.scopes) };
+  const scopes = pj(a.scopes);
+  // Existing ACE keys that can submit training can also control their own Kaggle runs.
+  // This is additive at authentication time, so users do not need to regenerate keys.
+  if (scopes.includes("train:submit") && !scopes.includes("train:control"))
+    scopes.push("train:control");
+  return { name: "agent:" + a.name, owner: false, scopes };
 }
 const allowed = (who, o) => who.owner || who.scopes.includes(o.scope);
 
