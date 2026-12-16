@@ -2140,8 +2140,18 @@ public class MainActivity extends Activity {
                         if (activeRunDialog != null && activeRunDialog.isShowing()) {
                             android.widget.Button controlButton = activeRunDialog.getButton(AlertDialog.BUTTON_NEUTRAL);
                             if (controlButton != null && (state.equals("running") || state.equals("paused"))) {
-                                controlButton.setText(state.equals("paused") ? "Continue" : "Stop training");
-                                controlButton.setEnabled(true);
+                                String label = String.valueOf(controlButton.getText());
+                                if (state.equals("paused")) {
+                                    if (!label.equals("Resuming...")) {
+                                        controlButton.setText("Continue");
+                                        controlButton.setEnabled(true);
+                                    }
+                                } else if (!label.equals("Pausing...")) {
+                                    controlButton.setText("Stop training");
+                                    controlButton.setEnabled(true);
+                                }
+                            } else if (controlButton != null) {
+                                controlButton.setEnabled(false);
                             }
                         }
                         if (activeRunProgress != null) {
