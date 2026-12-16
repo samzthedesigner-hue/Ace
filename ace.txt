@@ -686,7 +686,7 @@ const OPS = {
   cancel_run: op("owner", { run_id: str }, async (env, a) => {
     const run = await getRun(env, a.run_id);
     if (!run) throw new Fail("run not found", 404);
-    if (!["queued", "running", "submission_uncertain"].includes(run.status))
+    if (!["queued", "running", "paused", "submission_uncertain"].includes(run.status))
       throw new Fail("run is not active; current status is " + run.status);
     if (!run.kernel) throw new Fail("Kaggle kernel reference is missing; refusing an unsafe cancellation");
     const [accepted] = await all(env,
