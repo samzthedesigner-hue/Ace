@@ -2031,7 +2031,7 @@ public class MainActivity extends Activity {
                         });
                     }
                 });
-                b.setNeutralButton("Stop training", null);
+                b.setNeutralButton(currentStatus.equals("paused") ? "Continue" : "Stop training", null);
             } else {
                 b.setPositiveButton("Run again", new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int w) {
