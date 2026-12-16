@@ -1950,11 +1950,12 @@ public class MainActivity extends Activity {
             String currentStatus = r.optString("status", "");
             if (currentStatus.equals("queued") || currentStatus.equals("running")
                     || currentStatus.equals("submission_uncertain")) {
-                b.setNeutralButton("Stop training", new DialogInterface.OnClickListener() {
+                b.setNeutralButton("✕ Dismiss", new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int w) {
-                        confirm("Send a cancellation request to Kaggle for this run? "
-                                + "ACE will keep its logs and history, and will wait for Kaggle to confirm that compute has stopped.",
-                                "Stop Kaggle session", new Click() {
+                        confirm("Dismiss this Kaggle session? "
+                                + "ACE will request cancellation using your configured Kaggle API token. "
+                                + "Your notebook, logs and run history will be preserved.",
+                                "Dismiss Kaggle session", new Click() {
                             public void click() {
                                 work(new Task() {
                                     public Object run() throws Exception {
