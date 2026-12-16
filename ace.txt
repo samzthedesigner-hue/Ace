@@ -90,12 +90,17 @@ Acquisition happens on Kaggle before the script starts. Hugging Face licence and
 recorded in a dataset_info event; gated datasets need an HF token with access.
 
 ## Run statuses
-pending_approval, submitting, queued, running, completed, failed, dataset_failed,
+pending_approval, submitting, queued, running, paused, completed, failed, dataset_failed,
 submit_failed, interrupted, rejected
 
+In the live run dialog, ✕ cancels the Kaggle session and waits for Kaggle's cancellation
+acknowledgement. Stop training sends a cooperative pause command to the notebook process;
+Continue resumes it. Pausing retains the Kaggle session and GPU allocation. Cancellation
+is the action that asks Kaggle to stop the session and release its compute.
+
 ## Event types
-job_submitted, job_queued, progress, dataset_info, training_started, log, metric, checkpoint,
-output, completed, failed, dataset_failed.
+job_submitted, job_queued, progress, dataset_info, training_started, pause_requested, paused,
+resume_requested, resumed, log, metric, checkpoint, output, completed, failed, dataset_failed.
 Failure events carry kind: training | dataset | authentication | backend.
 
 ## What the training script sees
@@ -252,37 +257,63 @@ CREATE TABLE IF NOT EXISTS pairs (code_hash TEXT PRIMARY KEY, expires_at TEXT NO
 CREATE TABLE IF NOT EXISTS oauth_codes (code_hash TEXT PRIMARY KEY, client_id TEXT, redirect TEXT, challenge TEXT, expires_at TEXT NOT NULL);
 ===== FILE: app/src/main/assets/worker.js =====
 const BOOT = String.raw`
-import base64, json, os, re, subprocess, sys, time, uuid, hashlib, urllib.request, traceback
+import base64, json, os, re, subprocess, sys, time, uuid, hashlib, urllib.request, traceback, threading, signal
 C = json.loads(base64.b64decode("__CONFIG__"))
 ROOT, queue = "/tmp/ace_data", []
 PHASE = "bootstrap"
+SEND_LOCK = threading.Lock()
 if C["hf_token"]: os.environ["HF_TOKEN"] = C["hf_token"]
 
 def send(kind=None, payload=None, attempts=4):
-    if kind:
-        queue.append({"key": str(uuid.uuid4()), "type": kind, "payload": payload})
-    delay = 2
-    while queue:
-        body = json.dumps({"run_id": C["run_id"], "events": queue[:50]}).encode()
-        req = urllib.request.Request(C["ingest_url"], body, {
-            "authorization": "Bearer " + C["ingest_token"],
-            "content-type": "application/json", "user-agent": "ace-kaggle"})
+    with SEND_LOCK:
+        if kind:
+            queue.append({"key": str(uuid.uuid4()), "type": kind, "payload": payload})
+        delay = 2
+        while queue:
+            body = json.dumps({"run_id": C["run_id"], "events": queue[:50]}).encode()
+            req = urllib.request.Request(C["ingest_url"], body, {
+                "authorization": "Bearer " + C["ingest_token"],
+                "content-type": "application/json", "user-agent": "ace-kaggle"})
+            try:
+                with urllib.request.urlopen(req, timeout=20) as response:
+                    if response.status < 200 or response.status >= 300:
+                        raise RuntimeError("telemetry HTTP " + str(response.status))
+                del queue[:50]
+                delay = 2
+            except Exception as e:
+                print("ACE_TELEMETRY_RETRY phase=%s attempt=%d error=%s" %
+                      (PHASE, 5-attempts, str(e)[:300]), flush=True)
+                attempts -= 1
+                if attempts <= 0:
+                    print("ACE_TELEMETRY_PENDING events=%d" % len(queue), flush=True)
+                    return False
+                time.sleep(delay)
+                delay = min(delay * 2, 15)
+        return True
+
+def control_loop(proc):
+    control_url = C["ingest_url"].rsplit("/", 1)[0] + "/control?run_id=" + C["run_id"]
+    current = "running"
+    while proc.poll() is None:
         try:
-            with urllib.request.urlopen(req, timeout=20) as response:
-                if response.status < 200 or response.status >= 300:
-                    raise RuntimeError("telemetry HTTP " + str(response.status))
-            del queue[:50]
-            delay = 2
+            req = urllib.request.Request(control_url, headers={
+                "authorization": "Bearer " + C["ingest_token"],
+                "user-agent": "ace-kaggle-control"})
+            with urllib.request.urlopen(req, timeout=10) as response:
+                desired = json.loads(response.read().decode()).get("state", "running")
+            if desired == "paused" and current != "paused" and proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGSTOP)
+                current = "paused"
+                print("ACE_TRAINING_PAUSED", flush=True)
+                send("paused", {"mechanism": "SIGSTOP", "gpu_allocation_retained": True})
+            elif desired == "running" and current == "paused" and proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGCONT)
+                current = "running"
+                print("ACE_TRAINING_RESUMED", flush=True)
+                send("resumed", {"mechanism": "SIGCONT"})
         except Exception as e:
-            print("ACE_TELEMETRY_RETRY phase=%s attempt=%d error=%s" %
-                  (PHASE, 5-attempts, str(e)[:300]), flush=True)
-            attempts -= 1
-            if attempts <= 0:
-                print("ACE_TELEMETRY_PENDING events=%d" % len(queue), flush=True)
-                return False
-            time.sleep(delay)
-            delay = min(delay * 2, 15)
-    return True
+            print("ACE_CONTROL_POLL_RETRY error=%s" % str(e)[:250], flush=True)
+        time.sleep(2)
 
 def acquire(d):
     name = d["id"].rstrip("/").split("/")[-1].split("?")[0] or "file"
@@ -360,7 +391,10 @@ try:
           (entry_name, len(script), len(manifest)), flush=True)
     PHASE = "training"
     p = subprocess.Popen([sys.executable, "-u", entry], env=env, cwd="/kaggle/working",
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+        start_new_session=True)
+    controller = threading.Thread(target=control_loop, args=(p,), daemon=True)
+    controller.start()
     lines, last, tail, lastck = [], time.time(), [], 0
     METRIC = re.compile(r"step\s+(\d+)\s*/\s*(\d+).*?loss\s*[:=]?\s*([0-9.]+)", re.I)
     for line in p.stdout:
@@ -560,11 +594,11 @@ const OPS = {
     "SELECT * FROM runs ORDER BY created_at DESC LIMIT 50")).map(fixRun)),
   status: op("status:read", { run_id: str }, async (env, a) => {
     let run = await getRun(env, a.run_id);
-    if (run.kernel && ["queued", "running", "submission_uncertain"].includes(run.status)) {
+    if (run.kernel && ["queued", "running", "paused", "submission_uncertain"].includes(run.status)) {
       const k = await kaggle(env, `kernels/status?userName=${env.KAGGLE_USER}&kernelSlug=${run.kernel}`);
       const state = String(k.status || "").toUpperCase();
       run.kaggle = k.status;
-      if (state === "RUNNING" && run.status !== "running") {
+      if (state === "RUNNING" && run.status !== "running" && run.status !== "paused") {
         run = await setStatus(env, run.id, "running");
       } else if (state === "COMPLETE" && run.status !== "completed") {
         run = await setStatus(env, run.id, "completed");
@@ -636,6 +670,19 @@ const OPS = {
     await addEvent(env, id, "job_submitted", { by: who.name, hardware });
     return auto ? push(env, await getRun(env, id), origin)
       : { run_id: id, status: "pending_approval" }; }),
+  pause_run: op("owner", { run_id: str }, async (env, a) => {
+    const run = await getRun(env, a.run_id);
+    if (run.status !== "running") throw new Fail("run must be running before it can be paused");
+    await addEvent(env, run.id, "pause_requested", { requested_at: now() });
+    return { run_id: run.id, status: "pause_requested",
+      message: "ACE will pause the training process; Kaggle retains the session and GPU allocation." };
+  }),
+  resume_run: op("owner", { run_id: str }, async (env, a) => {
+    const run = await getRun(env, a.run_id);
+    if (run.status !== "paused") throw new Fail("run is not paused");
+    await addEvent(env, run.id, "resume_requested", { requested_at: now() });
+    return { run_id: run.id, status: "resume_requested", message: "ACE will resume the training process." };
+  }),
   cancel_run: op("owner", { run_id: str }, async (env, a) => {
     const run = await getRun(env, a.run_id);
     if (!run) throw new Fail("run not found", 404);
@@ -823,10 +870,21 @@ async function ingest(req, env) {
   const rows = await all(env, `SELECT * FROM events WHERE event_key IN (${events.map(() => "?").join(",")})`,
     ...events.map(e => e.key));
   await mirror(env, "events", rows.map(e => ({ ...e, payload: pj(e.payload) })));
-  const map = { training_started: "running", completed: "completed",
-    failed: "failed", dataset_failed: "dataset_failed" };
+  const map = { training_started: "running", paused: "paused", resumed: "running",
+    completed: "completed", failed: "failed", dataset_failed: "dataset_failed" };
   for (const e of events) if (map[e.type]) await setStatus(env, run_id, map[e.type]);
   return J({ ok: true });
+}
+
+async function control(req, env) {
+  const u = new URL(req.url);
+  const run_id = u.searchParams.get("run_id") || "";
+  if (!run_id || req.headers.get("authorization") !== "Bearer " + await sign(env, run_id))
+    throw new Fail("unauthorised", 401);
+  const [latest] = await all(env,
+    "SELECT type FROM events WHERE run_id=? AND type IN ('pause_requested','resume_requested') ORDER BY id DESC LIMIT 1",
+    run_id);
+  return J({ state: latest && latest.type === "pause_requested" ? "paused" : "running" });
 }
 
 async function mcp(req, env, who, origin) {
@@ -1017,6 +1075,7 @@ export default {
       if (path === "/authorize") return await authorize(req, env, origin);
       if (path === "/token" && req.method === "POST") return await token(req, env);
       if (path === "/ingest" && req.method === "POST") return await ingest(req, env);
+      if (path === "/control" && req.method === "GET") return await control(req, env);
       let who;
       try { who = await auth(req, env); }
       catch (e) {
@@ -1947,15 +2006,15 @@ public class MainActivity extends Activity {
             b.setPositiveButton("Approve", decide("approve", id));
             b.setNeutralButton("Reject", decide("reject", id));
         } else {
-            String currentStatus = r.optString("status", "");
-            if (currentStatus.equals("queued") || currentStatus.equals("running")
-                    || currentStatus.equals("submission_uncertain")) {
-                b.setNeutralButton("✕ Dismiss", new DialogInterface.OnClickListener() {
+            final String currentStatus = r.optString("status", "");
+            final boolean active = currentStatus.equals("queued") || currentStatus.equals("running")
+                    || currentStatus.equals("paused") || currentStatus.equals("submission_uncertain");
+            if (active) {
+                b.setPositiveButton("✕", new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int w) {
-                        confirm("Dismiss this Kaggle session? "
-                                + "ACE will request cancellation using your configured Kaggle API token. "
-                                + "Your notebook, logs and run history will be preserved.",
-                                "Dismiss Kaggle session", new Click() {
+                        confirm("Cancel this Kaggle run and release its allocated compute? "
+                                + "ACE will preserve the notebook, logs and run history.",
+                                "Cancel Kaggle run", new Click() {
                             public void click() {
                                 work(new Task() {
                                     public Object run() throws Exception {
@@ -1972,7 +2031,20 @@ public class MainActivity extends Activity {
                         });
                     }
                 });
+                if (currentStatus.equals("running") || currentStatus.equals("paused")) {
+                    b.setNeutralButton(currentStatus.equals("paused") ? "Continue" : "Stop training", null);
+                }
             } else {
+                b.setPositiveButton("Run again", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        work(new Task() {
+                            public Object run() throws Exception {
+                                return Sync.resubmit(MainActivity.this, r, java.util.UUID.randomUUID().toString());
+                            }
+                        }, show);
+                    }
+                });
+            }
                 b.setPositiveButton("Run again", new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int w) {
                         work(new Task() {
@@ -1998,6 +2070,28 @@ public class MainActivity extends Activity {
             }
         });
         activeRunDialog.show();
+        if (r.optString("status", "").equals("running") || r.optString("status", "").equals("paused")) {
+            final android.widget.Button controlButton = activeRunDialog.getButton(AlertDialog.BUTTON_NEUTRAL);
+            if (controlButton != null) controlButton.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    final String op = controlButton.getText().toString().equals("Continue")
+                            ? "resume_run" : "pause_run";
+                    controlButton.setEnabled(false);
+                    controlButton.setText(op.equals("pause_run") ? "Pausing..." : "Resuming...");
+                    work(new Task() {
+                        public Object run() throws Exception {
+                            return Api.call(MainActivity.this, op, new JSONObject().put("run_id", id));
+                        }
+                    }, new Done() {
+                        public void done(Object result) throws Exception {
+                            status.setText(String.valueOf(result));
+                            sync();
+                            controlButton.setEnabled(true);
+                        }
+                    });
+                }
+            });
+        }
         liveHandler.post(liveRefresh);
     }
 
@@ -2051,6 +2145,13 @@ public class MainActivity extends Activity {
                         if (activeRunTitle != null) activeRunTitle.setText("Kaggle: " + state
                                 + (progress >= 0 ? "  •  " + progress + "%" : "")
                                 + (problem.length() > 0 ? "\n" + problem : ""));
+                        if (activeRunDialog != null && activeRunDialog.isShowing()) {
+                            android.widget.Button controlButton = activeRunDialog.getButton(AlertDialog.BUTTON_NEUTRAL);
+                            if (controlButton != null && (state.equals("running") || state.equals("paused"))) {
+                                controlButton.setText(state.equals("paused") ? "Continue" : "Stop training");
+                                controlButton.setEnabled(true);
+                            }
+                        }
                         if (activeRunProgress != null) {
                             activeRunProgress.setVisibility(progress >= 0 ? View.VISIBLE : View.GONE);
                             if (progress >= 0) activeRunProgress.setProgress(progress);
