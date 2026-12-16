@@ -2031,20 +2031,8 @@ public class MainActivity extends Activity {
                         });
                     }
                 });
-                if (currentStatus.equals("running") || currentStatus.equals("paused")) {
-                    b.setNeutralButton(currentStatus.equals("paused") ? "Continue" : "Stop training", null);
-                }
+                b.setNeutralButton("Stop training", null);
             } else {
-                b.setPositiveButton("Run again", new DialogInterface.OnClickListener() {
-                    public void onClick(DialogInterface d, int w) {
-                        work(new Task() {
-                            public Object run() throws Exception {
-                                return Sync.resubmit(MainActivity.this, r, java.util.UUID.randomUUID().toString());
-                            }
-                        }, show);
-                    }
-                });
-            }
                 b.setPositiveButton("Run again", new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int w) {
                         work(new Task() {
@@ -2070,9 +2058,14 @@ public class MainActivity extends Activity {
             }
         });
         activeRunDialog.show();
-        if (r.optString("status", "").equals("running") || r.optString("status", "").equals("paused")) {
-            final android.widget.Button controlButton = activeRunDialog.getButton(AlertDialog.BUTTON_NEUTRAL);
-            if (controlButton != null) controlButton.setOnClickListener(new View.OnClickListener() {
+        final android.widget.Button controlButton = activeRunDialog.getButton(AlertDialog.BUTTON_NEUTRAL);
+        if (controlButton != null && (r.optString("status", "").equals("queued")
+                || r.optString("status", "").equals("running")
+                || r.optString("status", "").equals("paused")
+                || r.optString("status", "").equals("submission_uncertain"))) {
+            controlButton.setEnabled(r.optString("status", "").equals("running")
+                    || r.optString("status", "").equals("paused"));
+            controlButton.setOnClickListener(new View.OnClickListener() {
                 public void onClick(View v) {
                     final String op = controlButton.getText().toString().equals("Continue")
                             ? "resume_run" : "pause_run";
@@ -2086,7 +2079,6 @@ public class MainActivity extends Activity {
                         public void done(Object result) throws Exception {
                             status.setText(String.valueOf(result));
                             sync();
-                            controlButton.setEnabled(true);
                         }
                     });
                 }
